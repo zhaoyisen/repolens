@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+.repolens/
+*.sqlite3*
+gihub-api-tokens.txt
+github-api-tokens.txt
+/.hallmark/
+/assets/owners/
+.env
+.env.*
+!.env.example

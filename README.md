@@ -1,0 +1,43 @@
+# RepoLens
+
+公开 GitHub 项目发现、中文 AI 分析与个人收藏。前端和 API 由同一个 Python 服务提供，个人数据保存在 SQLite。
+
+## Windows 启动
+
+```powershell
+cd D:\devlop\github-tool
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe server.py
+```
+
+打开 [RepoLens 本地站点](http://127.0.0.1:18765/)。注册账号后在「模型设置」添加服务商、模型标识和 API Key。测试连接会向选定模型发起一次真实请求。首次总结预选默认配置，同一项目下次分析预选上次成功使用的配置。生成或取证失败时保留原有历史。
+
+## 运行配置
+
+| 环境变量 | 用途 |
+|---|---|
+| REPOLENS_DATA | 数据目录，默认是当前用户目录下的 `.repolens`。备份时应同时保存数据库和模型加密密钥文件，建议停服后复制整个目录。 |
+| REPOLENS_GITHUB_TOKEN | 可选，用于提高 GitHub API 配额。只需公开仓库读取权限。 |
+| REPOLENS_MODEL_ENDPOINTS | 管理员允许站点用户访问的额外模型服务基地址，如内网 LiteLLM 网关。多个用英文逗号分隔。个人也可直接填写服务器可直连的公网 HTTPS 模型地址。 |
+| REPOLENS_DOC_HOSTS | 允许读取的额外官方文档域名，按完整域名匹配，多个用英文逗号分隔。 |
+| WECHAT_APP_ID / WECHAT_APP_SECRET | 微信开放平台网站应用凭据。 |
+| REPOLENS_PUBLIC_ORIGIN | 对外访问的 HTTPS 站点地址。微信回调为此地址加 `/api/wechat/callback`，须与微信开放平台的授权回调域匹配。 |
+
+账号密码登录可独立使用。微信授权成功后自动进入站点，已登录用户可以在账号页绑定微信。服务默认只监听本机。单机开发入口使用 Python 自带 HTTP 服务，向公网部署时需另外配置域名、TLS、反向代理与访问限制。
+
+## 数据来源
+
+采集线程按小时保存候选公开仓库的 Star 数，并轮询用户收藏或分析过的项目。每轮优先检查等待最久的 35 个仓库。发现默认分支提交发生变化后，在收藏、分析记录和项目页提示本人。热门榜结合近期增长加速度和 GitHub 周榜，升星榜按已观测项目的滚动 168 小时净增排列。冷启动时显示注明日期的历史快照，只有具备可核实基线或确认在窗口内创建的仓库才会参与净增排名。候选来自 Trending 和公开搜索，覆盖面受 GitHub 接口配额与搜索数量限制。
+
+仓库分析固定到提交，读取目录、README、Skill、示例和操作文档，并向模型提供编号来源。已有历史时同时读取两次提交的差异。生成结果、使用的模型和依据版本按用户保存。对于大型仓库，结果中的「取证范围」说明读取上限或缺失资料。
+
+## 验证
+
+```powershell
+python -m unittest discover -v
+```
+
+## 许可证
+
+RepoLens 源码采用 [MIT 许可证](LICENSE)。
