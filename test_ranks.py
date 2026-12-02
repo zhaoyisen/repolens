@@ -1,8 +1,9 @@
 import importlib.util
 import tempfile
 import unittest
+from test_environment import LocalTestCase
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import URLError
 
 ranks = __import__("ranks") if importlib.util.find_spec("ranks") else None
@@ -15,7 +16,7 @@ def project(slug, stars, created=0, trend=None):
                 trendingWeek=350 if trend else None, language="Python", description="demo")
 
 
-class RankingTests(unittest.TestCase):
+class RankingTests(LocalTestCase):
     def setUp(self):
         self.assertIsNotNone(ranks, "The live ranking collector is missing")
         directory = tempfile.TemporaryDirectory()
@@ -97,3 +98,42 @@ class RankingTests(unittest.TestCase):
         with patch.object(ranks, "_read", side_effect=earlier_request_finishes_late):
             ranks._check_revisions(["owner/repo"], NOW + HOUR)
         self.assertEqual(ranks.revisions(), {"owner/repo": newer})
+
+    def test_hourly_restart_and_web_observation_do_not_duplicate_or_suppress_notification(self):
+        sha = "f" * 40
+        ranks.note_revision("owner/repo", sha, NOW - 1)
+        notify = Mock()
+        def publish(now):
+            ranks._publish([project("owner/repo", 30)], now)
+        with patch.object(ranks.time, "time", return_value=NOW), patch.object(ranks, "refresh", side_effect=publish) as refresh, patch.object(
+                ranks, "_read", return_value='[{"sha":"' + sha + '"}]'):
+            with ranks._round_lock() as acquired:
+                self.assertTrue(acquired)
+                self.assertFalse(ranks.run_hour(lambda: ["owner/repo"], notify))
+            self.assertTrue(ranks.run_hour(lambda: ["owner/repo"], notify))
+            self.assertFalse(ranks.run_hour(lambda: ["owner/repo"], notify))
+        refresh.assert_called_once()
+        notify.assert_called_once_with("owner/repo", sha, NOW)
+
+    def test_failed_notification_is_retried_without_republishing_rankings(self):
+        sha = "f" * 40
+        notify = Mock(side_effect=[RuntimeError("simulated transaction failure"), None])
+        def publish(now):
+            ranks._publish([project("owner/repo", 30)], now)
+        with patch.object(ranks.time, "time", return_value=NOW), patch.object(ranks, "refresh", side_effect=publish) as refresh, patch.object(
+                ranks, "_read", return_value='[{"sha":"' + sha + '"}]'):
+            with self.assertRaises(RuntimeError):
+                ranks.run_hour(lambda: ["owner/repo"], notify)
+            self.assertTrue(ranks.run_hour(lambda: ["owner/repo"], notify))
+        refresh.assert_called_once()
+        self.assertEqual(notify.call_count, 2)
+
+    def test_scheduler_metrics_report_starvation_and_filtered_revisions(self):
+        slugs = ["one/repo", "two/repo"]
+        with patch.object(ranks, "REVISION_LIMIT", 1), patch.object(ranks, "_read", return_value='[{"sha":"' + "d"*40 + '"}]'):
+            ranks._check_revisions(slugs, NOW)
+        with patch("accounts.tracked_slugs", return_value=slugs), patch.object(ranks.time, "time", return_value=NOW + 20):
+            metrics = ranks.scheduler_metrics()
+        self.assertEqual((metrics["pendingRepositories"], metrics["oldestWaitSeconds"]), (1, 20))
+        self.assertEqual(ranks.revisions(["ONE/Repo"]), {"one/repo": "d"*40})
+        self.assertEqual(ranks.revisions([]), {})

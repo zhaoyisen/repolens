@@ -22,7 +22,7 @@
   let state={user:null,models:[],runs:[],favorites:[],defaultId:"",revisions:{}};
   const currentUser=()=>state.user;
   const personalData=()=>state;
-  function accept(next){ state=next; }
+  function accept(next){ state=next;Activity.reset(next.user?.id || ""); }
   async function api(path,data){
     const options=data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)};
     const response=await fetch("/api/"+path,{...options,cache:"no-store"});
@@ -140,27 +140,6 @@
     return title("我的收藏", "共 " + records.length + " 个项目") + '<section class="panel personal-list">' + rows + '</section>';
   }
 
-  function historyView() {
-    if (!currentUser()) return denied("我的分析记录");
-    const groups = new Map();
-    listRuns().forEach(run => { const key = slugKey(run.slug); if (!groups.has(key)) groups.set(key, []); groups.get(key).push(run); });
-    if (!groups.size) return title("我的分析记录") + empty("history", "还没有分析记录",
-      "成功生成的总结会按项目归档，每一版都可以回看。", action("person-discover", "去发现项目", "btn primary"));
-    let rows = "";
-    groups.forEach(runs => {
-      const latest = runs[0];
-      rows += '<article class="history-item"><div class="list-row"><div class="row-body">' +
-        action("person-report", esc(latest.slug), "text-link", 'data-slug="' + esc(latest.slug) + '"') + '<p class="muted">' +
-        esc(latest.modelName) + '　' + esc(when(latest.at)) + '</p></div>' +
-        (needsUpdate(latest.slug) ? action("person-report", "项目已更新 · 查看总结", "btn", 'data-slug="'+esc(latest.slug)+'"') : '') +
-        '<span class="pill">' + runs.length + ' 版总结</span></div>' +
-        '<details><summary>历史版本</summary><div class="stack history-versions">' +
-        runs.map(run => action("person-run", esc(when(run.at)) + '　' + esc(run.modelName) + (run.version ? '　' + esc(run.version) : ''), "text-link",
-          'data-slug="' + esc(run.slug) + '" data-id="' + esc(run.id) + '"')).join("") + '</div></details></article>';
-    });
-    return title("我的分析记录", groups.size + " 个项目，" + listRuns().length + " 份总结") + '<section class="panel personal-list">' + rows + '</section>';
-  }
-
   function modelEditor(model) {
     const selected = model?.provider || "DeepSeek";
     const fixedDefault = !getModels().length || model?.id === defaultModelId();
@@ -202,7 +181,8 @@
     if (view === "auth" || view === "account") return loginView(params);
     if (view === "models") return settingsView(params);
     if (view === "favorites") return favoritesView();
-    if (view === "history") return historyView();
+    if (view === "history") return currentUser()?Activity.history(params):denied("我的分析记录");
+    if (view==="notifications") return currentUser()?Activity.notices(params):denied("通知中心");
     return "";
   }
 

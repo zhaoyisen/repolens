@@ -58,13 +58,13 @@
     const sources=(run.sources || []).filter(item=>/^https:\/\//i.test(item.url)).map((item,i)=>'<li>'+source(item.url,'['+(i+1)+'] '+(item.label || item.url))+'</li>');
     return '<article class="report-article"><div class="generated-report">'+esc(run.body)+'</div>'+section('资料来源','<ul class="evidence-sources">'+sources.join('')+'</ul>')+'</article>';
   }
-  function generationForm(data, runs, busy) {
+  function generationForm(data, runs, busy, job) {
     const slug = data.slug;
     const member = personal().currentUser();
     const models = member ? personal().getModels() : [];
     const previous = runs[0];
-    const preferred = previous ? previous.modelId : personal().defaultModelId();
-    const missing = previous && !models.some(model => String(model.id) === String(preferred));
+    const preferred = job?.status==="failed" ? job.modelId : previous?.modelId || personal().defaultModelId();
+    const missing = preferred && !models.some(model => String(model.id) === String(preferred));
     const selected = missing ? '' : String(preferred || models[0]?.id || '');
     const error = member ? errors.get(JSON.stringify([member.id, slug])) : null;
     let content;
@@ -78,7 +78,7 @@
       const modelOptions = models.map(model => '<option value="' + esc(model.id) + '"' + (String(model.id) === selected ? ' selected' : '') + '>' + esc(model.name) + (String(model.id) === String(personal().defaultModelId()) ? '（默认）' : '') + '</option>').join('');
       content = '<form data-form="proj-generate" class="model-control stack" data-repo="' + esc(slug) + '"><label class="field">分析模型<select name="model" required' + (busy ? ' disabled' : '') + '>' +
         (missing ? '<option value="" selected disabled>上次的模型已删除，请选择</option>' : '') + modelOptions + '</select></label>' +
-        '<button type="submit" class="btn primary"' + (busy ? ' disabled aria-busy="true"' : '') + '>' + icon('sparkles') + (busy ? '正在整理样例…' : previous ? '重新生成总结' : '生成我的总结') + '</button>' +
+        '<button type="submit" class="btn primary"' + (busy ? ' disabled aria-busy="true"' : '') + '>' + icon('sparkles') + (busy ? '任务处理中…' : job?.status==='failed' ? '重新提交分析' : previous ? '重新生成总结' : '生成我的总结') + '</button>' +
         (error ? '<small role="alert">' + esc(error) + '</small>' : '') + '</form>';
     }
     return '<section class="report-aside panel stack"><h2 class="section-title">分析设置</h2>' + content + '<small class="muted">使用所选个人模型，成功后保存新版本。</small></section>';
@@ -92,39 +92,33 @@
       '</article>';
   }
 
-  function history(data, runs) {
-    if (!runs.length) return '<section class="empty"><h3>还没有历史总结</h3><p class="muted">每次成功生成的版本都会保存在这里。</p>' + button(data.slug, 'start', '去生成总结', 'btn primary') + '</section>';
-    return '<section class="report-article"><h2 class="section-title">历史版本</h2><div class="stack">' + runs.map((run, idx) =>
-      '<div class="list-row historical-row"><div><strong>' + esc(run.version || '仓库快照') + '</strong><p class="muted">' + esc(encodeDate(run.at)) + ' / ' + esc(modelLabel(run)) + '</p></div>' +
-      button(data.slug, 'read', idx ? '查看此版' : '查看最新版', 'btn', 'data-run="' + esc(unique(run)) + '"') + '</div>'
-    ).join('') + '</div></section>';
-  }
-
   function render(params = {}) {
     const slug = slugOf(params.repo || params.slug);
     if (!slug) return '<section class="empty"><h1>项目地址无效</h1><p>请使用包含作者和项目名的 GitHub 仓库地址。</p></section>';
     const data = repoData(slug);
     const tab = ['report','history'].includes(params.tab) ? params.tab : 'overview';
     const member = personal().currentUser();
-    const runs = member ? personal().listRuns(slug) : [];
-    const idx = params.run ? runs.findIndex(run => unique(run) === params.run) : 0;
-    const chosen = runs[Math.max(0,idx)];
+    const projectHistory = member ? Activity.projectRuns(slug) : null;
+    const runs = projectHistory?.value?.items || [];
+    const job=member ? Activity.projectJob(slug,params.job) : null;
+    const runId=params.run || (params.job && job?.runId) || runs[0]?.id;
     const starred = member && personal().isFav(slug);
     const newVersion = runs.length && data.version && data.version !== runs[0].version;
-    const busy = member && work.has(JSON.stringify([member.id,slug]));
+    const busy = member && (work.has(JSON.stringify([member.id,slug])) || ["queued","running"].includes(job?.status));
     const [owner, name] = slug.split('/');
     const [current, mine, past] = ['仓库概览', '我的总结', '历史版本'];
     const tabs = [['overview',current],['report',mine],['history',past]].map(([key,title]) =>
-      button(slug, 'tab', title + (key === 'history' && runs.length ? ' <span>' + runs.length + '</span>' : ''), 'project-tab' + (key === tab ? ' active' : ''), 'data-tab="' + key + '"' + (key === tab ? ' aria-current="page"' : ''))
+      button(slug, 'tab', title, 'project-tab' + (key === tab ? ' active' : ''), 'data-tab="' + key + '"' + (key === tab ? ' aria-current="page"' : ''))
     ).join('');
-    const report = chosen ? '<div class="analysis-paper"><div class="project-meta">' + esc(chosen.version || '仓库资料') + ' / ' + esc(modelLabel(chosen)) + ' / ' + esc(encodeDate(chosen.at)) + '</div>' + article(data,chosen,runs[Math.max(0,idx) + 1]) + '</div>' :
+    const report = tab==='report' && member && runId ? Activity.report(slug,runId,chosen=>'<div class="analysis-paper"><div class="project-meta">' + esc(chosen.version) + ' / ' + esc(modelLabel(chosen)) + ' / ' + esc(encodeDate(chosen.at)) + '</div>' + article(data,chosen) + '</div>') :
       '<section class="empty"><h2>生成第一份项目总结</h2><p>按你的模型配置保存项目概述、功能和使用说明。</p></section>';
+    const compare = [params.from,params.to].every(v=>/^[0-9a-f]{40}$/.test(v || "")) ? source(ghUrl(slug)+"/compare/"+params.from+"..."+params.to,"查看两次提交之间的变化") : "";
     const reminder = newVersion ? '<div class="project-note update-note"><strong>项目有更新</strong><span>上次总结基于 ' + esc(runs[0].version || '较早快照') + '，当前资料为 ' + esc(data.version) + '。</span></div>' : '';
     return '<div class="project-view">'+(data.loadError?'<div class="project-note">'+esc(data.loadError)+' <button class="btn" data-action="retry-repo">重新获取仓库</button></div>':'')+'<header class="page-head project-heading"><div><p class="repo-owner">'+ esc(owner) + ' /</p><h1 class="page-title">' + esc(name) + '</h1><p class="muted">' + esc(data.description || 'GitHub 公开仓库') + '</p></div><div class="controls project-actions">' +
       button(slug, 'fav', icon('bookmark') + (starred ? '已收藏' : '收藏项目'), 'btn' + (starred ? ' selected' : ''), 'aria-pressed="' + Boolean(starred) + '" data-tab="' + tab + '" data-run="' + esc(params.run || '') + '"') + source(ghUrl(slug), 'GitHub') +
-      '</div></header><nav class="project-tabs" aria-label="项目内容">' + tabs + '</nav>' + reminder + '<div class="project-layout"><div>' +
-      (tab === 'history' ? history(data, runs) : tab === 'report' ? report : overview(data)) +
-      '</div><aside class="project-rail">' + generationForm(data,runs,busy) + '</aside></div></div>';
+      '</div></header><nav class="project-tabs" aria-label="项目内容">' + tabs + '</nav>' + reminder + compare + Activity.jobNote(job) + '<div class="project-layout"><div>' +
+      (tab === 'history' ? member?Activity.history(params,slug):generationForm(data,runs,busy,job) : tab === 'report' ? report : overview(data)) +
+       '</div><aside class="project-rail">' + (member && !projectHistory?.value ? Activity.fallback(projectHistory) : generationForm(data,runs,busy,job)) + '</aside></div></div>';
   }
 
   function click(action, element) {
@@ -173,8 +167,8 @@
     work.set(key,true); errors.delete(key); ui().refresh();
     personal().api("generate",{slug,modelId:model.id}).then(next=>{
       if(personal().currentUser()?.id!==member.id)return;
-      personal().accept(next);
-      if(location.hash===origin)target(slug,"report");
+      Activity.submitted(next);
+      if(location.hash===origin)target(slug,"report",{job:next.id});
     }).catch(e=>errors.set(key,e.message)).finally(()=>{work.delete(key);ui().refresh();});
     return true;
   }

@@ -1,0 +1,42 @@
+name: repolens
+x-runtime: &runtime
+  image: ${REPOLENS_IMAGE:-repolens:local}
+  build: .
+  restart: unless-stopped
+  env_file: ${REPOLENS_ENV_FILE:-.env}
+  environment:
+    REPOLENS_ENV: production
+    REPOLENS_DATA: /tmp/repolens
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+services:
+  web:
+    <<: *runtime
+    ports:
+      - "127.0.0.1:${REPOLENS_PORT:-18765}:8000"
+    healthcheck:
+      test: ["CMD", "python", "health.py"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+  worker:
+    <<: *runtime
+    command: ["python", "worker.py"]
+    healthcheck:
+      test: ["CMD", "python", "worker.py", "--healthcheck"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+  scheduler:
+    <<: *runtime
+    command: ["python", "scheduler.py"]
+    healthcheck:
+      test: ["CMD", "python", "scheduler.py", "--healthcheck"]
+      interval: 30s
+      timeout: 8s
+      retries: 3

@@ -2,6 +2,7 @@
 import json
 import os
 import unittest
+from test_environment import LocalTestCase
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -27,7 +28,7 @@ class Response(requests.Response):
         self.headers["Content-Type"] = "text/plain" if isinstance(data, str) else "application/json"
 
 
-class AnalysisTests(unittest.TestCase):
+class AnalysisTests(LocalTestCase):
     def setUp(self):
         self.assertIsNotNone(svc, "Repository analysis service must exist")
         self.requests = []

@@ -1,2 +1,12 @@
 gihub-api-tokens.txt
 github-api-tokens.txt
+.git
+.hallmark
+.env
+.env.*
+.venv
+__pycache__
+*.sqlite3*
+*.fernet
+test_*.py
+docs

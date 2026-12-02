@@ -135,9 +135,9 @@
       '<div class="empty"><h3>'+(isGrowth?'正在积累净增数据':'正在获取公开榜单')+'</h3><p>请刷新页面，或查看 GitHub 官方周榜。</p><a href="https://github.com/trending?since=weekly">查看数据来源</a></div>';
     const stampLabel={bootstrap:'历史快照',cached:'最近成功采集',partial:'部分来源已更新',live:'更新'};
     const captureTime=snapshot?.captured ? snapshotFormat.format(new Date(snapshot.captured))+' · '+(stampLabel[snapshot.status] || '采集') : '等待首次采集';
-    return hero()+'<section class="leaderboard content-width" aria-labelledby="rank-heading"><div class="rank-title"><div class="rank-heading-group"><h2 id="rank-heading">开源排行榜</h2><span class="period">近 7 天</span></div><span class="snapshot-time">'+icon('clock',15)+'<time datetime="'+esc(snapshot?.captured)+'">'+esc(captureTime)+'</time></span></div>'+
+    return hero()+'<section class="leaderboard content-width" aria-labelledby="rank-heading"><div class="rank-title"><div class="rank-heading-group"><h2 id="rank-heading">已发现项目榜</h2><span class="period">近 7 天</span></div><span class="snapshot-time">'+icon('clock',15)+'<time datetime="'+esc(snapshot?.captured)+'">'+esc(captureTime)+'</time></span></div>'+
     '<div class="rank-controls"><div class="rank-tabs" aria-label="榜单切换">'+tabs+'</div><details class="rank-method"><summary>'+icon('info',15)+'榜单说明</summary><div>'+esc(snapshot?.note || '每小时采集公开项目快照。')+'</div></details></div>'+
-    (isGrowth?'<p class="scope-note">仅统计有可核实基线的公开项目；首次启动后持续积累数据。</p>':'')+table+'</section>';
+    '<p class="scope-note">覆盖 '+(snapshot?.candidateCount ?? '—')+' 个候选项目，'+(snapshot?.measuredCount ?? '—')+' 个具备七天净增数据。</p>'+(isGrowth?'<p class="scope-note">仅统计有可核实基线的公开项目；首次启动后持续积累数据。</p>':'')+table+'</section>';
   }
   function cleanSlug(raw) {
     const value=raw.trim();
@@ -154,7 +154,7 @@
   }
   function render() {
     const {view,params}=route();
-    const titles={ranking:'发现',auth:'账号',project:'项目详情',favorites:'我的收藏',history:'分析记录',models:'模型设置'};
+    const titles={notifications:'通知中心',ranking:'发现',auth:'账号',project:'项目详情',favorites:'我的收藏',history:'分析记录',models:'模型设置'};
     const active=Object.hasOwn(titles,view)?view:'ranking';
     if(active==='project')loadRepo(params.repo || params.slug);
     const user=Personal.currentUser();
@@ -213,7 +213,7 @@
     if(Personal.currentUser() && route().view==='auth' && route().params.oauth==='1'){
       resumeAfterLogin();
     }
-    render(); await refreshPublic();
+    render(); Activity.poll(); await refreshPublic();
     setInterval(async()=>{
       if(document.hidden)return;
       await refreshPublic();

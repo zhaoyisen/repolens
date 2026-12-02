@@ -17,9 +17,11 @@ import requests
 import accounts
 import analysis_service
 import ranks
+import jobs
+import database
 
 ROOT = Path(__file__).resolve().parent
-STATIC = {'index.html','app.js','personal.js','project.js','base.css','tokens.css','style.css','assets/mark.svg'}
+STATIC = {'index.html','app.js','personal.js','project.js','activity.js','base.css','tokens.css','style.css','assets/mark.svg'}
 REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z')
 EMPTY = dict(user=None, models=[], runs=[], favorites=[], defaultId='')
 
@@ -31,7 +33,7 @@ def valid_slug(value):
 
 
 def wechat_enabled():
-    return all(os.getenv(x) for x in ('WECHAT_APP_ID','WECHAT_APP_SECRET','REPOLENS_PUBLIC_ORIGIN'))
+    return (os.getenv('REPOLENS_ENABLE_WECHAT')=='1' and all(os.getenv(x) for x in ('WECHAT_APP_ID','WECHAT_APP_SECRET','REPOLENS_PUBLIC_ORIGIN')))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -66,7 +68,7 @@ class Handler(BaseHTTPRequestHandler):
     def state(self, uid):
         result=dict(accounts.state(uid) if uid else EMPTY)
         tracked={x['slug'].lower() for x in result['favorites']+result['runs']}
-        result['revisions']={k:v for k,v in ranks.revisions().items() if k in tracked} if tracked else {}
+        result['revisions']=ranks.revisions(tracked) if tracked else {}
         result['wechatAvailable']=wechat_enabled()
         return result
 
@@ -75,8 +77,15 @@ class Handler(BaseHTTPRequestHandler):
         origin=self.server.origin
         if self.headers.get('Host','').lower()!=urlsplit(origin).netloc.lower() and self.headers.get('Host','').lower() not in self.server.local_hosts:
             return self.reply(403,{'error':'请求主机不正确'})
-        if self.command=='POST' and self.headers.get('Origin') not in (None, origin, 'http://'+self.headers.get('Host','')):
+        if self.command=='POST' and self.headers.get('Origin') not in (None, origin) and not (self.headers.get('Host','') in self.server.local_hosts and self.headers.get('Origin')=='http://'+self.headers['Host']):
             return self.reply(403,{'error':'请求来源不正确'})
+        if path=='/healthz' and self.command=='GET':
+            if database.mysql_enabled():
+                db=database.mysql_connection()
+                try:
+                    with db.cursor() as cur: cur.execute('SELECT 1')
+                finally: db.close()
+            return self.reply(200,{'status':'ok'})
         if self.command=='GET' and not path.startswith('/api/'):
             file=path.lstrip('/') or 'index.html'
             if file not in STATIC and not re.fullmatch(r'assets/owners/[A-Za-z0-9-]+\.webp',file):
@@ -89,6 +98,19 @@ class Handler(BaseHTTPRequestHandler):
         uid=accounts.user_id(token) if token else None
         if self.command=='GET':
             params=parse_qs(query)
+            if path in ('/api/activity','/api/history','/api/report','/api/job','/api/notifications','/api/jobs'):
+                if not uid: return self.reply(401,{'error':'请先登录'})
+                page=max(1,int(params.get('page',['1'])[0]))
+                if path=='/api/history':
+                    return self.reply(200,accounts.history(uid,page,20,params.get('slug',[None])[0]))
+                if path=='/api/report' or path=='/api/job':
+                    key=params.get('id',[''])[0]
+                    item=accounts.run(uid,key) if path=='/api/report' else jobs.get_job(uid,key)
+                    return self.reply(200,item) if item else self.reply(404,{'error':'未找到记录'})
+                if path=='/api/notifications': return self.reply(200,jobs.notification_page(uid,page,20))
+                if path=='/api/jobs': return self.reply(200,jobs.job_page(uid,page,20))
+                return self.reply(200,{'unread':jobs.unread_count(uid),'latest':jobs.notifications(uid,1),
+                                       'jobs':jobs.list_jobs(uid,10)})
             if path=='/api/state': return self.reply(200,self.state(uid))
             if path=='/api/ranking': return self.reply(200,ranks.ranking())
             if path=='/api/catalog':
@@ -146,20 +168,12 @@ class Handler(BaseHTTPRequestHandler):
             accounts.favorite(uid,slug,version,enabled)
         elif path=='/api/generate':
             slug=valid_slug(d.get('slug'))
-            guard=(uid,slug)
-            with self.server.lock:
-                if guard in self.server.generating: return self.reply(409,{'error':'该项目正在生成总结'})
-                self.server.generating.add(guard)
-            try:
-                model=accounts.model_secret(uid,d['modelId'])
-                prev=next((r for r in accounts.state(uid)['runs'] if r['slug'].lower()==slug),None)
-                observed=time.time()
-                report=analysis_service.generate(slug,model,prev)
-                ranks.note_revision(slug,report['version'],observed)
-                accounts.add_run(uid,{**report,'modelId':d['modelId'],'modelName':model['name'],'modelCode':model['model']})
-                with self.server.lock: self.server.cache.pop(slug,None)
-            finally:
-                with self.server.lock: self.server.generating.discard(guard)
+            job=jobs.enqueue(uid,slug,d['modelId'])
+            return self.reply(202,job)
+        elif path=='/api/notifications/read':
+            if d.get('all') is not True and not isinstance(d.get('id'),str): raise ValueError('通知编号无效')
+            jobs.mark_read(uid,None if d.get('all') is True else d['id'])
+            return self.reply(200,{'unread':jobs.unread_count(uid)})
         else: return self.reply(404,{'error':'找不到接口'})
         return self.reply(200,self.state(uid))
 
@@ -175,27 +189,14 @@ class Handler(BaseHTTPRequestHandler):
     do_GET=do_POST=handle_api
 
 
-class App(ThreadingHTTPServer):
+class Service:
     def catalog(self,slug):
-        info=self.repo(slug)
-        key=(slug,info['version'])
-        with self.lock: cached=self.catalogs.get(key)
-        if cached is not None: return cached
-        catalog=analysis_service.skill_catalog_at(info)
-        with self.lock:
-            if len(self.catalogs)>=128: self.catalogs.pop(next(iter(self.catalogs)))
-            self.catalogs[key]=catalog
-        return catalog
+        return analysis_service.public_skill_catalog(slug)
 
     def repo(self,slug):
-        with self.lock: cached=self.cache.get(slug)
-        if cached and time.monotonic()-cached[0]<300: return cached[1]
         observed=time.time()
         info=analysis_service.repo_info(slug)
-        ranks.note_revision(slug,info['version'],observed)
-        with self.lock:
-            if len(self.cache)>=2048: self.cache.pop(next(iter(self.cache)))
-            self.cache[slug]=(time.monotonic(),info)
+        ranks.note_revision(slug,info['version'],info.get('observedAt',observed))
         return info
 
     def allow_auth(self,address):
@@ -208,18 +209,29 @@ class App(ThreadingHTTPServer):
             return True
 
 
-def create_server(host,port,directory,scheduler=True):
+class App(Service,ThreadingHTTPServer):
+    pass
+
+
+def initialize(app,directory,origin):
+    if os.getenv('REPOLENS_ENV')=='production' and not os.getenv('REPOLENS_REDIS_URL'):
+        raise RuntimeError('Production requires REPOLENS_REDIS_URL')
     directory.mkdir(exist_ok=True,parents=True)
     accounts.init(directory)
     ranks.init(directory)
-    app=App((host,port),Handler)
-    app.origin=os.getenv('REPOLENS_PUBLIC_ORIGIN',f'http://{host}:{app.server_port}').rstrip('/')
-    app.local_hosts={f'127.0.0.1:{app.server_port}',f'localhost:{app.server_port}'}
+    jobs.init()
+    app.origin=os.getenv('REPOLENS_PUBLIC_ORIGIN',origin).rstrip('/')
+    app.local_hosts=set()
     app.lock=threading.Lock()
-    app.cache={}
-    app.catalogs={}
-    app.generating=set()
     app.attempts=defaultdict(deque)
+
+
+def create_server(host,port,directory,scheduler=True):
+    if os.getenv('REPOLENS_ENV')=='production':
+        raise RuntimeError('Production web entry point is wsgi:application')
+    app=App((host,port),Handler)
+    initialize(app,directory,f'http://{host}:{app.server_port}')
+    app.local_hosts={f'127.0.0.1:{app.server_port}',f'localhost:{app.server_port}'}
     if scheduler: ranks.start(directory,accounts.tracked_slugs)
     return app
 

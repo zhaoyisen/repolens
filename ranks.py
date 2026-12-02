@@ -1,5 +1,5 @@
 """Hourly public GitHub discovery, observed star totals and favorite revisions."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from html import unescape
 import json
@@ -14,6 +14,8 @@ import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+import database
+import shared_cache
 
 TRENDING = "https://github.com/trending?since=weekly"
 API = "https://api.github.com"
@@ -46,11 +48,24 @@ def _slug_ok(slug):
 
 
 def _connect():
-    return sqlite3.connect(_db, timeout=10)
+    conn = sqlite3.connect(_db, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+@contextmanager
+def _session():
+    mysql = database.mysql_enabled()
+    with closing(database.mysql_connection() if mysql else _connect()) as conn:
+        yield database.Session(conn, mysql)
+        conn.commit()
 
 
 def init(directory):
     global _db
+    if database.mysql_enabled():
+        database.require_migrations()
+        return
     folder = Path(directory)
     folder.mkdir(parents=True, exist_ok=True)
     _db = folder / "rankings.sqlite3"
@@ -63,21 +78,36 @@ def init(directory):
             CREATE TABLE IF NOT EXISTS rank_state (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload TEXT, attempt INTEGER);
             CREATE TABLE IF NOT EXISTS revisions (
-                slug TEXT COLLATE NOCASE PRIMARY KEY, sha TEXT, checked INTEGER, observed REAL);
+                slug TEXT COLLATE NOCASE PRIMARY KEY, sha TEXT, checked REAL, observed REAL,
+                scheduled INTEGER DEFAULT 0, first_seen REAL);
+            CREATE TABLE IF NOT EXISTS scheduler_state (
+                singleton INTEGER PRIMARY KEY, completed_hour INTEGER, completed_at INTEGER);
         """)
         if "observed" not in {col[1] for col in db.execute("PRAGMA table_info(revisions)")}:
             db.execute("ALTER TABLE revisions ADD COLUMN observed REAL")
             db.execute("UPDATE revisions SET observed=checked WHERE sha IS NOT NULL")
+        if "scheduled" not in {col[1] for col in db.execute("PRAGMA table_info(revisions)")}:
+            db.execute("ALTER TABLE revisions ADD COLUMN scheduled INTEGER DEFAULT 0")
+        if "first_seen" not in {col[1] for col in db.execute("PRAGMA table_info(revisions)")}:
+            db.execute("ALTER TABLE revisions ADD COLUMN first_seen REAL")
+            db.execute("UPDATE revisions SET first_seen=checked")
 
 
 def _read(url):
+    if url.startswith(API + "/") and shared_cache.cooldown():
+        raise ValueError("GitHub rate limit cooldown")
     req = Request(url, headers={"User-Agent": "GitHub-Project-Library/1.0",
                                 "Accept": "application/vnd.github+json" if url.startswith(API) else "text/html"})
     token = os.getenv("REPOLENS_GITHUB_TOKEN")
     if token and url.startswith(API + "/"):
         req.add_unredirected_header("Authorization", "Bearer " + token)
-    with urlopen(req, timeout=9) as response:
-        raw = response.read(3_000_001)
+    try:
+        with urlopen(req, timeout=9) as response:
+            raw = response.read(3_000_001)
+    except HTTPError as error:
+        if url.startswith(API + "/"):
+            shared_cache.throttle(error.code, error.headers or {})
+        raise
     if len(raw) > 3_000_000:
         raise ValueError("GitHub response exceeded the expected size")
     return raw.decode("utf-8")
@@ -128,12 +158,13 @@ def _avatar(slug):
 
 def _publish(rows, observed, partial=False):
     hour = observed // HOUR
-    with closing(_connect()) as db, db:
+    with _session() as db:
         history = {}
-        for slot, slug, stars, timestamp, github_id in db.execute(
+        for previous in db.execute(
                 "SELECT hour,slug,stars,observed,github_id FROM totals WHERE hour IN (?,?,?)",
                 (hour - 168, hour - 24, hour - 48)):
-            history[(slot, slug.lower())] = stars, timestamp, github_id
+            history[(previous["hour"], previous["slug"].lower())] = (
+                previous["stars"], previous["observed"], previous["github_id"])
         items = []
         for row in rows:
             slug = row["slug"]
@@ -160,7 +191,7 @@ def _publish(rows, observed, partial=False):
                 item["previousDay"] = offsets[24] - offsets[48]
                 item["acceleration"] = item["day"] - item["previousDay"]
             items.append(item)
-            db.execute("INSERT OR REPLACE INTO totals VALUES (?,?,?,?,?)",
+            db.execute("REPLACE INTO totals(hour,slug,stars,observed,github_id) VALUES (?,?,?,?,?)",
                        (hour, slug, row["stars"], observed, row.get("githubId")))
         growth = sorted((r for r in items if r["week"] is not None),
                         key=lambda r: (-r["week"], r["slug"].lower()))
@@ -175,15 +206,16 @@ def _publish(rows, observed, partial=False):
                     windowHours=168, intervalHours=1)
         if partial:
             view["note"] = "部分 GitHub 数据源暂时不可用，当前仅列出本轮采集成功的项目。" + NOTE
-        db.execute("INSERT OR REPLACE INTO rank_state VALUES (1,?,?)",
-                   (json.dumps(view, ensure_ascii=False), observed))
+        payload = json.dumps(view, ensure_ascii=False)
+        db.execute("REPLACE INTO rank_state(singleton,payload,attempt) VALUES (1,?,?)", (payload, observed))
         db.execute("DELETE FROM totals WHERE hour < ?", (hour - 169,))
+    shared_cache.cache_ranking(payload, observed)
 
 
 def _bootstrap():
     # Use only the literal fields of the checked-in, timestamped source snapshot.
     path = Path(__file__).with_name("sample-data.js")
-    markup = path.read_text(encoding="utf-8") if path.exists() else ""
+    markup = path.read_text(encoding="utf-8") if not database.mysql_enabled() and path.exists() else ""
     stamp = re.search(r"captured:\s*'([^']+)'", markup)
     items = []
     for match in re.finditer(r"slug:\s*'([^']+)',\s*description:\s*'([^']*)',\s*category:\s*'[^']*',"
@@ -200,20 +232,24 @@ def _bootstrap():
 
 
 def ranking():
-    with closing(_connect()) as db:
-        row = db.execute("SELECT payload,attempt FROM rank_state WHERE singleton=1").fetchone()
-    if not row or not row[0]:
+    row = shared_cache.ranking_snapshot()
+    if row is None:
+        with _session() as db:
+            row = db.execute("SELECT payload,attempt FROM rank_state WHERE singleton=1").fetchone()
+        if row:
+            shared_cache.cache_ranking(row["payload"], row["attempt"])
+    if not row or not row["payload"]:
         return _bootstrap()
-    view = json.loads(row[0])
+    view = json.loads(row["payload"])
     captured = _epoch(view["captured"])
-    if row[1] > captured or time.time() - captured > 2 * HOUR:
+    if row["attempt"] > captured or time.time() - captured > 2 * HOUR:
         view["status"] = "cached"
         view["note"] = "当前显示最近一次成功采集的缓存，请以快照时间为准。" + view["note"]
     return view
 
 
-def refresh():
-    now = int(time.time())
+def refresh(now=None):
+    now = int(time.time()) if now is None else now
     rows = {}
     partial = False
     for load in (lambda: _trending(_read(TRENDING)), lambda: _search("pushed", now - 168 * HOUR),
@@ -227,24 +263,43 @@ def refresh():
     if rows:
         _publish(rows.values(), now, partial)
     else:
-        with closing(_connect()) as db, db:
-            db.execute("INSERT INTO rank_state VALUES(1,NULL,?) ON CONFLICT(singleton) DO UPDATE SET "
-                       "attempt=MAX(excluded.attempt, COALESCE(attempt,0)+1)", (now,))
+        with _session() as db:
+            suffix = ("ON DUPLICATE KEY UPDATE attempt=GREATEST(?, COALESCE(attempt,0)+1)" if db.mysql else
+                      "ON CONFLICT(singleton) DO UPDATE SET attempt=MAX(?, COALESCE(attempt,0)+1)")
+            db.execute("INSERT INTO rank_state(singleton,payload,attempt) VALUES(1,NULL,?) " + suffix, (now, now))
+            prior = db.execute("SELECT payload,attempt FROM rank_state WHERE singleton=1").fetchone()
+        shared_cache.cache_ranking(prior["payload"], prior["attempt"])
 
 
-def revisions():
-    with closing(_connect()) as db:
-        return dict(db.execute("SELECT lower(slug),sha FROM revisions WHERE sha IS NOT NULL"))
+def revisions(slugs=None):
+    query = "SELECT slug,sha FROM revisions WHERE sha IS NOT NULL"
+    with _session() as db:
+        if slugs is None:
+            return {row["slug"].lower(): row["sha"] for row in db.execute(query)}
+        keys = sorted({slug.lower() for slug in slugs if _slug_ok(slug)})
+        result = {}
+        for offset in range(0, len(keys), 256):
+            chunk = keys[offset:offset + 256]
+            marks = ",".join("?" for _ in chunk)
+            result.update((r["slug"].lower(), r["sha"]) for r in db.execute(query + f" AND slug IN ({marks})", chunk))
+        return result
 
 
-def _record_revision(slug, sha, checked, observed):
-    with closing(_connect()) as db, db:
-        db.execute("""
-            INSERT INTO revisions(slug,sha,checked,observed) VALUES (?,?,?,?)
-            ON CONFLICT(slug) DO UPDATE SET checked=MAX(checked,excluded.checked),
+def _record_revision(slug, sha, checked, observed, scheduled=0):
+    with _session() as db:
+        if db.mysql:
+            update = """ON DUPLICATE KEY UPDATE checked=GREATEST(checked,VALUES(checked)),
+                scheduled=GREATEST(scheduled,VALUES(scheduled)),
+                sha=IF(VALUES(observed)>COALESCE(observed,0),VALUES(sha),sha),
+                observed=IF(VALUES(observed)>COALESCE(observed,0),VALUES(observed),observed)"""
+        else:
+            update = """ON CONFLICT(slug) DO UPDATE SET checked=MAX(checked,excluded.checked),
+                scheduled=MAX(scheduled,excluded.scheduled),
                 sha=CASE WHEN excluded.observed>COALESCE(observed,0) THEN excluded.sha ELSE sha END,
                 observed=CASE WHEN excluded.observed>COALESCE(observed,0) THEN excluded.observed ELSE observed END
-        """, (slug.lower(), sha, checked, observed))
+            """
+        db.execute("INSERT INTO revisions(slug,sha,checked,observed,scheduled,first_seen) VALUES (?,?,?,?,?,?) " + update,
+                   (slug.lower(), sha, checked, observed, scheduled, checked))
 
 
 def note_revision(slug, sha, observed_at):
@@ -253,17 +308,37 @@ def note_revision(slug, sha, observed_at):
         _record_revision(slug, sha, observed_at, observed_at)
 
 
-def _check_revisions(slugs, now):
+def _check_revisions(slugs, now, notify=None, clock=None, beat=None):
     tracked = {slug.lower() for slug in slugs if _slug_ok(slug)}
-    with closing(_connect()) as db, db:
-        checks = dict(db.execute("SELECT slug,checked FROM revisions"))
-        db.executemany("DELETE FROM revisions WHERE slug=? AND checked<?",
-                       [(s, now - 168 * HOUR) for s in checks.keys() - tracked])
-    due = sorted((s for s in tracked if checks.get(s, 0) // HOUR < now // HOUR),
-                 key=lambda s: (checks.get(s, 0), s))
-    for slug in due[:REVISION_LIMIT]:
+    with _session() as db:
+        checks = {row["slug"]: (row["scheduled"], row["first_seen"]) for row in
+                  db.execute("SELECT slug,scheduled,first_seen FROM revisions")}
+        ignore = "INSERT IGNORE" if db.mysql else "INSERT OR IGNORE"
+        missing = sorted(tracked - checks.keys())
+        for offset in range(0, len(missing), 256):
+            chunk = missing[offset:offset + 256]
+            marks = ",".join("(?,0,0,?)" for _ in chunk)
+            db.execute(ignore + " INTO revisions(slug,checked,scheduled,first_seen) VALUES " + marks,
+                       [v for s in chunk for v in (s, now)])
+        untracked = sorted(checks.keys() - tracked)
+        for offset in range(0, len(untracked), 256):
+            chunk = untracked[offset:offset + 256]
+            marks = ",".join("?" for _ in chunk)
+            db.execute(f"DELETE FROM revisions WHERE slug IN ({marks}) AND checked<?", [*chunk, now - 168 * HOUR])
+    due = []
+    for slug in tracked:
+        last, first = checks.get(slug, (0, now))
+        if last // HOUR < now // HOUR:
+            due.append(((last // HOUR + 1) * HOUR if last else first or now, slug))
+    due.sort()
+    for _, slug in due[:REVISION_LIMIT]:
+        if beat is not None:
+            beat()
+        if shared_cache.cooldown():
+            break
         sha = None
         clear = False
+        observed = clock() if clock else now
         try:
             # A configured token might also have private repository access.
             if os.getenv("REPOLENS_GITHUB_TOKEN"):
@@ -273,15 +348,85 @@ def _check_revisions(slugs, now):
             if data and re.fullmatch(r"[0-9a-f]{40}", str(data[0].get("sha"))):
                 sha = data[0]["sha"]
         except HTTPError as error:
-            if error.code in (403, 429):
+            if error.code == 429 or shared_cache.cooldown():
                 break
             clear = error.code in (404, 409, 410)
         except (OSError, HTTPException, ValueError, KeyError, TypeError):
             pass
-        _record_revision(slug, sha, now, now if sha or clear else None)
+        if clear:
+            shared_cache.hide(slug)
+        if sha:
+            shared_cache.observe_public_head(slug, sha, observed)
+            if notify is not None:
+                notify(slug, sha, observed)
+        _record_revision(slug, sha, observed, observed if sha or clear else None, scheduled=now)
+
+
+@contextmanager
+def _round_lock():
+    # MySQL named locks release on disconnect, including abrupt scheduler termination.
+    if database.mysql_enabled():
+        with closing(database.mysql_connection()) as conn, conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK(CONCAT('rank:',LEFT(SHA2(DATABASE(),256),48)),0) AS acquired")
+            yield cur.fetchone()["acquired"] == 1
+    else:
+        # Use a separate SQLite file so web connections can publish direct observations.
+        with closing(sqlite3.connect(_db.with_name("scheduler-lock.sqlite3"), timeout=0)) as lock:
+            try:
+                lock.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower():
+                    raise
+                yield False
+            else:
+                yield True
+
+
+def run_hour(tracked_slugs, notify=None, beat=None):
+    with _round_lock() as acquired:
+        if not acquired:
+            return False
+        now = int(time.time())
+        hour = now // HOUR
+        with _session() as db:
+            state = db.execute("SELECT completed_hour FROM scheduler_state WHERE singleton=1").fetchone()
+            last = db.execute("SELECT attempt FROM rank_state WHERE singleton=1").fetchone()
+        if state and state["completed_hour"] >= hour:
+            return False
+        if not last or last["attempt"] // HOUR < hour:
+            refresh(now)
+        _check_revisions(tracked_slugs(), now, notify, time.time, beat)
+        if shared_cache.cooldown():
+            return False
+        with _session() as db:
+            db.execute("REPLACE INTO scheduler_state(singleton,completed_hour,completed_at) VALUES (1,?,?)",
+                       (hour, int(time.time())))
+        return True
+
+
+def scheduler_metrics():
+    import accounts
+    now = int(time.time())
+    tracked = set(accounts.tracked_slugs())
+    with _session() as db:
+        latest = db.execute("SELECT completed_hour,completed_at FROM scheduler_state WHERE singleton=1").fetchone()
+        snapshot = db.execute("SELECT payload FROM rank_state WHERE singleton=1").fetchone()
+        checked = {row["slug"]: (row["scheduled"], row["first_seen"]) for row in
+                   db.execute("SELECT slug,scheduled,first_seen FROM revisions")}
+    waits = []
+    for slug in tracked:
+        last, first = checked.get(slug, (0, now))
+        if last // HOUR < now // HOUR:
+            waits.append(max(0, now - ((last // HOUR + 1) * HOUR if last else first or now)))
+    captured = _epoch(json.loads(snapshot["payload"])["captured"]) if snapshot and snapshot["payload"] else None
+    return dict(lastCompletedHour=latest["completed_hour"] if latest else None,
+                lastCompletedAt=latest["completed_at"] if latest else None, lastSnapshotAt=captured,
+                nextScheduledAt=(now // HOUR + 1) * HOUR, snapshotAgeSeconds=now - captured if captured else None,
+                pendingRepositories=len(waits), oldestWaitSeconds=int(max(waits, default=0)))
 
 
 def start(directory, tracked_slugs):
+    import jobs
     global _worker
     with _start_lock:
         if _worker is not None and _worker.is_alive():
@@ -291,17 +436,11 @@ def start(directory, tracked_slugs):
         def run():
             while True:
                 try:
-                    with closing(_connect()) as db:
-                        last = db.execute("SELECT attempt FROM rank_state WHERE singleton=1 AND payload IS NOT NULL").fetchone()
-                    if not last or last[0] // HOUR < int(time.time()) // HOUR:
-                        refresh()
+                    run_hour(tracked_slugs, jobs.observe_revision)
                 except Exception:
-                    log.exception("GitHub ranking collection failed")
-                try:
-                    _check_revisions(tracked_slugs(), int(time.time()))
-                except Exception:
-                    log.exception("GitHub favorite revision check failed")
-                time.sleep(HOUR - time.time() % HOUR)
+                    log.exception("GitHub hourly collection failed")
+                delay = shared_cache.cooldown() or HOUR - time.time() % HOUR
+                time.sleep(delay)
 
         _worker = threading.Thread(target=run, name="github-hourly-collector", daemon=True)
         _worker.start()

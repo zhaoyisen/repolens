@@ -1,15 +1,20 @@
 import json
+import os
 import tempfile
 import time
 import unittest
+from test_environment import LocalTestCase
 from pathlib import Path
 from unittest.mock import patch
 
 import accounts
 
 
-class AccountTests(unittest.TestCase):
+class AccountTests(LocalTestCase):
     def setUp(self):
+        env = patch.dict(os.environ, REPOLENS_ENV="development", REPOLENS_MYSQL_URL="", REPOLENS_FERNET_KEY="")
+        env.start()
+        self.addCleanup(env.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
@@ -76,10 +81,46 @@ class AccountTests(unittest.TestCase):
             self.assertEqual(accounts.state(bob)[key], [])
         accounts.delete_model(self.uid, mid)
         self.assertEqual(accounts.state(self.uid)["defaultId"], second)
-        self.assertEqual(accounts.state(self.uid)["runs"], [run])
+        summary = {k:v for k, v in run.items() if k not in {"body", "sources"}}
+        self.assertEqual(accounts.state(self.uid)["runs"], [summary])
+        self.assertEqual(accounts.run(self.uid, run["id"]), run)
+        self.assertIsNone(accounts.run(bob, run["id"]))
         self.assertEqual(run["sources"], src)
         accounts.favorite(self.uid, "OWNER/REPO", "", False)
         self.assertEqual(accounts.tracked_slugs(), ["owner/repo"])
+
+    def test_history_pages_latest_summaries_and_transaction_rollback(self):
+        report = dict(modelId="deleted-model", modelName="Writing", modelCode="v1",
+                      body="private body", sources=[{"url":"README"}])
+        with accounts.transaction(write=True) as db:
+            old, other, new = [accounts.insert_run(db, self.uid, dict(report, slug=slug))
+                               for slug in ["Owner/Repo", "Owner/Next", "owner/repo"]]
+        with self.assertRaises(ZeroDivisionError):
+            with accounts.transaction(write=True) as db:
+                accounts.insert_run(db, self.uid, dict(report, slug="owner/rolled-back"))
+                raise ZeroDivisionError
+        with patch.object(accounts, "STATE_RUN_LIMIT", 1):
+            state = accounts.state(self.uid)
+        self.assertEqual([r["id"] for r in state["runs"]], [new["id"]])
+        self.assertEqual(state["runCount"], 3)
+        self.assertEqual(accounts.latest_run(self.uid, "OWNER/REPO"), new)
+        self.assertIsNone(accounts.latest_run(self.uid, "OWNER/MISSING"))
+        page = accounts.history(self.uid, 2, 1)
+        self.assertEqual((page["total"], page["items"][0]["id"]), (3, other["id"]))
+        selected = accounts.history(self.uid, 2, 1, "OWNER/REPO")
+        self.assertEqual((selected["total"], selected["items"][0]["id"]), (2, old["id"]))
+        self.assertNotIn("body", selected["items"][0])
+        self.assertNotIn("sources", selected["items"][0])
+        self.assertEqual(accounts.history(self.uid, 5, 1), {"total":3, "items":[]})
+        for args in [(0, 1), (1, 101), (True, 1)]:
+            with self.assertRaises(ValueError):
+                accounts.history(self.uid, *args)
+
+    def test_snapshot_is_encrypted_and_readable_after_restart(self):
+        token = accounts.encrypt_snapshot(self.model)
+        self.assertNotIn(self.model["key"].encode(), token)
+        accounts.init(self.directory)
+        self.assertEqual(accounts.decrypt_snapshot(token), self.model)
 
     def test_wechat_state_is_single_use_expiring_and_bound_to_actor(self):
         bind = accounts.begin_wechat(self.uid)

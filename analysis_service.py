@@ -5,6 +5,7 @@ import os
 import posixpath
 import re
 import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
@@ -12,6 +13,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import requests
 import urllib3
+import shared_cache
 
 
 class AnalysisError(ValueError):
@@ -55,10 +57,22 @@ def _status(label, status):
 
 def _request(method, url, label, limit, **kwargs):
     """Hard cap decoded response bytes; never forward credentials on redirects."""
+    github = url.startswith("https://api.github.com/")
+    if github and shared_cache.cooldown():
+        raise AnalysisError("GitHub 已限流，请在配额恢复后重试。")
     try:
         with requests.request(method, url, allow_redirects=False, stream=True,
                               timeout=(5, 120 if method == "POST" else 15),
                               auth=lambda request: request, **kwargs) as response:
+            if github:
+                shared_cache.throttle(response.status_code, response.headers)
+            if response.status_code in (404, 410):
+                path = urlsplit(url).path
+                repo_path = re.fullmatch(r"/repos/([^/]+/[^/]+)", path) if github else None
+                if method == "HEAD" and url.startswith("https://github.com/"):
+                    repo_path = re.fullmatch(r"/([^/]+/[^/]+)", path)
+                if repo_path:
+                    shared_cache.hide(repo_path[1])
             _status(label, response.status_code)
             data = bytearray()
             for chunk in response.iter_content(32_768):
@@ -96,8 +110,34 @@ def _valid_slug(slug):
 def repo_info(slug):
     if not _valid_slug(slug):
         raise AnalysisError("请输入有效的 GitHub 仓库，格式为 owner/repo。")
+    info = _cached(slug, "meta", "", lambda: _public_head(slug))
+    _verify_public_access(info["slug"])
+    return info
+
+
+def _verify_public_access(slug):
+    # A server token may be privileged. Confirm anonymous visibility before sharing
+    # cached evidence or handing it to a reader's model, even during the metadata TTL.
+    try:
+        shared_cache.check_public(slug)
+    except shared_cache.HiddenRepository as exc:
+        raise AnalysisError(str(exc)) from None
+    if os.getenv("REPOLENS_GITHUB_TOKEN") and shared_cache.client() is not None:
+        _request("HEAD", "https://github.com/" + slug, "GitHub", 0, headers={"User-Agent": "RepoLens"})
+
+
+def _cached(slug, kind, identity, load):
+    try:
+        return shared_cache.cached(slug, kind, identity, load)
+    except (shared_cache.CacheUnavailable, shared_cache.HiddenRepository) as exc:
+        raise AnalysisError(str(exc)) from None
+
+
+def _public_head(slug):
+    observed = time.time()
     repo = _github(slug)
     if repo.get("private") is not False or repo.get("visibility", "public") != "public":
+        shared_cache.hide(slug)
         raise AnalysisError("仅可分析公开 GitHub 仓库。")
     canonical, branch = repo.get("full_name"), repo.get("default_branch")
     if not _valid_slug(canonical) or not isinstance(branch, str) or not branch:
@@ -108,11 +148,12 @@ def repo_info(slug):
         raise AnalysisError("无法取得默认分支的提交版本。")
     return {"slug": canonical, "version": version, "tree": head.get("commit", {}).get("tree", {}).get("sha"),
             "description": repo.get("description") or "", "language": repo.get("language") or "",
-            "stars": int(repo.get("stargazers_count", 0)), "branch": branch}
+            "stars": int(repo.get("stargazers_count", 0)), "branch": branch, "observedAt": observed}
 
 
 def _tree(info):
-    return _github(info["slug"], "/git/trees/" + (info.get("tree") or info["version"]) + "?recursive=1")
+    sha = info.get("tree") or info["version"]
+    return _cached(info["slug"], "tree", sha, lambda: _github(info["slug"], "/git/trees/" + sha + "?recursive=1"))
 
 
 def _skill_paths(tree):
@@ -355,7 +396,7 @@ def _comparison(info, previous):
     pair = old + "..." + info["version"]
     url = "https://github.com/" + info["slug"] + "/compare/" + pair
     try:
-        changes = _github(info["slug"], "/compare/" + pair)
+        changes = _cached(info["slug"], "compare", pair, lambda: _github(info["slug"], "/compare/" + pair))
     except AnalysisError as exc:
         return f"未取得两次提交的差异资料。{exc}", None
     notes = {"status": changes.get("status"), "ahead_by": changes.get("ahead_by"), "behind_by": changes.get("behind_by"),
@@ -372,7 +413,7 @@ REPORT_INSTRUCTION = """用简体中文撰写供初次使用者阅读的 GitHub 
 不要输出 HTML、伪造链接或宣称实际运行过项目。"""
 
 
-def generate(slug, model, previous=None):
+def generate(slug, model, previous=None, *, before_model=None):
     info = repo_info(slug)
     slug, version = info["slug"], info["version"]
     root = "https://github.com/" + slug
@@ -400,8 +441,10 @@ def generate(slug, model, previous=None):
     def read_file(path):
         encoded = quote(path, safe="/")
         try:
-            raw = _request("GET", f"https://raw.githubusercontent.com/{slug}/{version}/{encoded}", "仓库文件", MAX_FILE_BYTES)
-            value = raw.decode("utf-8-sig")
+            def load():
+                raw = _request("GET", f"https://raw.githubusercontent.com/{slug}/{version}/{encoded}", "仓库文件", MAX_FILE_BYTES)
+                return raw.decode("utf-8-sig")
+            value = _cached(slug, "file", version + "/" + path, load)
             if not value.strip() or "\0" in value:
                 raise UnicodeError
         except (AnalysisError, UnicodeError):
@@ -444,6 +487,9 @@ def generate(slug, model, previous=None):
     notes.append("已按固定提交抽取项目文件，长文与较大目录仅取节选。")
     prompt = json.dumps({"仓库": slug, "比较状态": comparison or "首次分析",
                          "取证范围": notes, "证据": materials}, ensure_ascii=False)
+    _verify_public_access(slug)
+    if before_model is not None:
+        before_model()
     body = _model_text(model, REPORT_INSTRUCTION, prompt)
     citations = re.findall(r"\[(\d{1,8})\]", body)
     if not citations or any(not 1 <= int(n) <= len(materials) for n in citations):
@@ -457,7 +503,7 @@ def generate(slug, model, previous=None):
         body += "\n\n发现的技能文件\n" + "\n".join(
             f"{path} · 已读取 [{read[path]}]" if path in read else f"{path} · 未读取"
             for path in skills)
-    return {"slug": slug, "version": version, "body": body,
+    return {"slug": slug, "version": version, "body": body, "observedAt": info.get("observedAt"),
             "sources": [{"label": label, "url": url} for label, url, _ in evidence]}
 
 

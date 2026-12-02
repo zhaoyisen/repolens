@@ -9,6 +9,7 @@
   <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
   <script defer src="personal.js"></script>
+  <script defer src="activity.js"></script>
   <script defer src="project.js"></script>
   <script defer src="app.js"></script>
 </head>
@@ -23,7 +24,7 @@
         <a class="nav-link" href="#/history" data-view="history">分析记录</a>
         <a class="nav-link" href="#/models" data-view="models">模型设置</a>
       </nav>
-      <div class="nav-tools"><button class="btn primary nav-account" data-action="account" id="account-button">登录 / 注册</button><button class="menu-toggle icon-btn" id="menu-button" data-action="menu" aria-expanded="false" aria-controls="main-nav" aria-label="打开菜单">菜单</button></div>
+      <div class="nav-tools"><a id="notice-button" href="#/notifications" aria-label="通知中心" hidden><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 17h14l-2-3V9a5 5 0 0 0-10 0v5zm5 2a2 2 0 0 0 4 0"/></svg><span></span></a><button class="btn primary nav-account" data-action="account" id="account-button">登录 / 注册</button><button class="menu-toggle icon-btn" id="menu-button" data-action="menu" aria-expanded="false" aria-controls="main-nav" aria-label="打开菜单">菜单</button></div>
     </div>
   </header>
   <main id="main-content" tabindex="-1">

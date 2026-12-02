@@ -245,3 +245,6 @@ input[type="checkbox"] { width:16px; height:16px; accent-color:var(--color-accen
   .app-foot>div { gap:var(--space-xs); font-size:10px; }
 }
 @media(prefers-reduced-motion:reduce) { *,*::before,*::after { scroll-behavior:auto!important; animation:none!important; transition:none!important; } }
+#notice-button {display:inline-flex;align-items:center;gap:.25rem;padding:.45rem;color:var(--color-text);text-decoration:none}
+#notice-button[hidden],#notice-button span:empty {display:none}
+#notice-button span {border-radius:1em;background:var(--color-accent);padding:0 .4em;color:white;font-size:.75rem}

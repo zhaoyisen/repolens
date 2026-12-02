@@ -15,29 +15,62 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
 
+import database
 
 _database = None
 _cipher = None
 SESSION_SECONDS = 7 * 86400
 _MODEL_FIELDS = "id, name, model, endpoint, provider"
+_RUN_FIELDS = "id,slug,modelId,modelName,modelCode,version,at"
+STATE_RUN_LIMIT = 100
 
 
 @contextmanager
-def _transaction(write=False):
+def transaction(write=False):
+    if database.mysql_enabled():
+        import pymysql
+        with closing(database.mysql_connection()) as conn:
+            try:
+                if write:
+                    with conn.cursor() as cursor:
+                        cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                conn.begin()
+                yield database.Session(conn, mysql=True)
+                conn.commit()
+            except pymysql.err.IntegrityError as exc:
+                conn.rollback()
+                if exc.args[0] == 1062 and any(index in str(exc) for index in
+                                               ("account_aliases.", "users.name_key", "users.email")):
+                    raise ValueError("账号名或邮箱已被使用。") from exc
+                if exc.args[0] == 1062 and "users.openid" in str(exc):
+                    raise ValueError("微信已关联账号，请重新授权。") from exc
+                raise
+            except BaseException:
+                conn.rollback()
+                raise
+        return
     with closing(sqlite3.connect(_database, timeout=15)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         with conn:
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            yield conn
+            yield database.Session(conn)
 
 
 def init(directory: Path):
     global _database, _cipher
+    key = os.environ.get("REPOLENS_FERNET_KEY")
+    if database.mysql_enabled():
+        if not key:
+            raise RuntimeError("MySQL requires a shared REPOLENS_FERNET_KEY")
+        cipher = Fernet(key.encode("ascii"))
+        database.require_migrations()
+        _database, _cipher = None, cipher
+        return
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     _database = directory / "accounts.sqlite3"
-    with _transaction(write=True) as db:
+    with transaction(write=True) as db:
         for statement in (
             """CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
@@ -59,19 +92,34 @@ def init(directory: Path):
                 modelCode TEXT NOT NULL, version TEXT NOT NULL, at TEXT NOT NULL,
                 body TEXT NOT NULL, sources TEXT NOT NULL)""",
             "CREATE INDEX IF NOT EXISTS runs_user ON runs(uid)",
+            "CREATE INDEX IF NOT EXISTS runs_user_slug ON runs(uid,slug COLLATE NOCASE)",
             "CREATE INDEX IF NOT EXISTS models_user ON models(uid)",
         ):
             db.execute(statement)
+        if key:
+            _cipher = Fernet(key.encode("ascii"))
+            return
         path = directory / "model-keys.fernet"
         if not path.exists():
             if db.execute("SELECT 1 FROM models WHERE credential IS NOT NULL LIMIT 1").fetchone():
                 raise RuntimeError("模型加密密钥文件缺失，请从备份恢复。")
+            if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='analysis_jobs'").fetchone()
+                    and db.execute("SELECT 1 FROM analysis_jobs WHERE snapshot IS NOT NULL LIMIT 1").fetchone()):
+                raise RuntimeError("任务加密密钥文件缺失，请从备份恢复。")
             key = Fernet.generate_key()
             with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
                 f.write(key)
                 f.flush()
                 os.fsync(f.fileno())
         _cipher = Fernet(path.read_bytes())
+
+
+def encrypt_snapshot(data):
+    return _cipher.encrypt(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+def decrypt_snapshot(token):
+    return json.loads(_cipher.decrypt(token))
 
 
 def _string(value, limit, required=True):
@@ -102,7 +150,7 @@ def _hash(password, salt):
 def _profile(name, email, password):
     name = _string(name, 32)
     email = _string(email, 254).casefold()
-    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
         raise ValueError("请输入有效的邮箱。")
     salt = secrets.token_bytes(16)
     return name, name.casefold(), email, _hash(_password_bytes(password), salt), salt
@@ -113,6 +161,19 @@ def _check_aliases(db, profile, uid=""):
     if db.execute("SELECT 1 FROM users WHERE id != ? AND (name_key IN (?,?) OR email IN (?,?))",
                   (uid, *names, *names)).fetchone():
         raise ValueError("账号名或邮箱已被使用。")
+
+
+def _reserve_aliases(db, uid, aliases):
+    # InnoDB's unique index also covers concurrent name-vs-email collisions.
+    if db.mysql:
+        db.execute("DELETE FROM account_aliases WHERE uid=?", (uid,))
+        for alias in sorted(set(aliases)):
+            db.execute("INSERT INTO account_aliases(alias,uid) VALUES (?,?)", (alias, uid))
+
+
+def _lock_user(db, uid):
+    if db.mysql:
+        db.execute("SELECT id FROM users WHERE id=? FOR UPDATE", (uid,)).fetchone()
 
 
 def _session(db, uid):
@@ -126,16 +187,17 @@ def _session(db, uid):
 def register(name, email, password):
     profile = _profile(name, email, password)
     uid = secrets.token_hex(16)
-    with _transaction(write=True) as db:
+    with transaction(write=True) as db:
         _check_aliases(db, profile)
         db.execute("INSERT INTO users (id,name,name_key,email,password,salt) VALUES (?,?,?,?,?,?)",
                    (uid, *profile))
+        _reserve_aliases(db, uid, profile[1:3])
         return _session(db, uid)
 
 
 def login(login, password):
     alias = _string(login, 254).casefold()
-    with _transaction() as db:
+    with transaction() as db:
         user = db.execute("SELECT id,password,salt FROM users WHERE name_key=? OR email=?",
                           (alias, alias)).fetchone()
     raw = _password_bytes(password)
@@ -143,28 +205,28 @@ def login(login, password):
     candidate = _hash(raw, salt)
     if not user or not user["password"] or not hmac.compare_digest(candidate, user["password"]):
         raise ValueError("账号或密码不正确。")
-    with _transaction(write=True) as db:
+    with transaction(write=True) as db:
         return _session(db, user["id"])
 
 
 def user_id(token):
     if not token:
         return None
-    with _transaction() as db:
+    with transaction() as db:
         row = db.execute("SELECT uid FROM sessions WHERE digest=? AND expires>?",
                          (_digest(token), int(time.time()))).fetchone()
         return row["uid"] if row else None
 
 
 def logout(token):
-    with _transaction(write=True) as db:
+    with transaction(write=True) as db:
         db.execute("DELETE FROM sessions WHERE digest=?", (_digest(token),))
 
 
 def begin_wechat(uid=None):
     nonce = secrets.token_hex(24)
     now = int(time.time())
-    with _transaction(write=True) as db:
+    with transaction(write=True) as db:
         db.execute("DELETE FROM oauth WHERE expires<=?", (now,))
         db.execute("INSERT INTO oauth VALUES (?,?,?)", (_digest(nonce), uid, now + 600))
     return nonce
@@ -173,8 +235,9 @@ def begin_wechat(uid=None):
 def finish_wechat(state, openid, current_uid=None):
     """Call only with the openid returned by WeChat for this app and a browser-verified state."""
     openid = _string(openid, 256)
-    with _transaction(write=True) as db:
-        request = db.execute("SELECT uid FROM oauth WHERE digest=? AND expires>?",
+    with transaction(write=True) as db:
+        lock = " FOR UPDATE" if db.mysql else ""
+        request = db.execute("SELECT uid FROM oauth WHERE digest=? AND expires>?" + lock,
                              (_digest(state), int(time.time()))).fetchone()
         if not request or request["uid"] != current_uid:
             raise ValueError("微信授权无效或已过期，请重新发起授权。")
@@ -194,22 +257,24 @@ def finish_wechat(state, openid, current_uid=None):
             name = "微信用户-" + uid[:16]
             db.execute("INSERT INTO users(id,name,name_key,openid) VALUES (?,?,?,?)",
                        (uid, name, name.casefold(), openid))
+            _reserve_aliases(db, uid, [name.casefold()])
         db.execute("DELETE FROM oauth WHERE digest=?", (_digest(state),))
         return _session(db, uid)
 
 
 def complete_profile(uid, name, email, password):
     profile = _profile(name, email, password)
-    with _transaction(write=True) as db:
+    with transaction(write=True) as db:
         _check_aliases(db, profile, uid)
         saved = db.execute("""UPDATE users SET name=?,name_key=?,email=?,password=?,salt=?
                               WHERE id=? AND openid IS NOT NULL AND password IS NULL""", (*profile, uid))
         if not saved.rowcount:
             raise ValueError("当前账号无需补全资料。")
+        _reserve_aliases(db, uid, profile[1:3])
 
 
 def wechat_recipient(uid):
-    with _transaction() as db:
+    with transaction() as db:
         row = db.execute("SELECT openid FROM users WHERE id=?", (uid,)).fetchone()
         return row["openid"] if row else None
 
@@ -237,7 +302,8 @@ def save_model(uid, data):
         raise ValueError("API Key 无效。")
     credential = _cipher.encrypt(key.encode("utf-8")) if key else None
     mid = data.get("id")
-    with _transaction(write=True) as db:
+    with transaction(write=True) as db:
+        _lock_user(db, uid)
         if mid:
             old = _model(db, uid, _string(mid, 128))
             if not key and old["credential"]:
@@ -258,25 +324,32 @@ def save_model(uid, data):
 
 
 def model_secret(uid, mid):
-    with _transaction() as db:
-        result = dict(_model(db, uid, mid))
-        encrypted = result.pop("credential")
-        result["key"] = _cipher.decrypt(encrypted).decode("utf-8") if encrypted else ""
-        return result
+    with transaction() as db:
+        return model_secret_in(db, uid, mid)
+
+
+def model_secret_in(db, uid, mid):
+    result = dict(_model(db, uid, mid))
+    encrypted = result.pop("credential")
+    result["key"] = _cipher.decrypt(encrypted).decode("utf-8") if encrypted else ""
+    return result
 
 
 def set_default(uid, mid):
-    with _transaction(write=True) as db:
+    with transaction(write=True) as db:
+        _lock_user(db, uid)
         _model(db, uid, mid)
         db.execute("UPDATE users SET default_model=? WHERE id=?", (mid, uid))
 
 
 def delete_model(uid, mid):
-    with _transaction(write=True) as db:
+    with transaction(write=True) as db:
+        _lock_user(db, uid)
         _model(db, uid, mid)
         db.execute("DELETE FROM models WHERE uid=? AND id=?", (uid, mid))
-        db.execute("""UPDATE users SET default_model=COALESCE(
-                      (SELECT id FROM models WHERE uid=? ORDER BY rowid LIMIT 1),'')
+        order = "seq" if db.mysql else "rowid"
+        db.execute(f"""UPDATE users SET default_model=COALESCE(
+                      (SELECT id FROM models WHERE uid=? ORDER BY {order} LIMIT 1),'')
                       WHERE id=? AND default_model=?""", (uid, uid, mid))
 
 
@@ -295,21 +368,23 @@ def favorite(uid, slug, version, enabled):
     slug = _slug(slug)
     if type(enabled) is not bool:
         raise ValueError("收藏状态无效。")
-    with _transaction(write=True) as db:
+    with transaction(write=True) as db:
         if enabled:
-            db.execute("""INSERT INTO favorites(uid,slug,version,at) VALUES (?,?,?,?)
-                          ON CONFLICT(uid,slug) DO NOTHING""",
+            conflict = (" ON DUPLICATE KEY UPDATE version=favorites.version" if db.mysql else
+                        " ON CONFLICT(uid,slug) DO NOTHING")
+            db.execute("INSERT INTO favorites(uid,slug,version,at) VALUES (?,?,?,?)" + conflict,
                        (uid, slug, _string(version, 256, required=False), _timestamp()))
         else:
             db.execute("DELETE FROM favorites WHERE uid=? AND slug=?", (uid, slug))
 
 
 def tracked_slugs():
-    with _transaction() as db:
-        return [row[0] for row in db.execute("SELECT lower(slug) FROM favorites UNION SELECT lower(slug) FROM runs ORDER BY 1")]
+    with transaction() as db:
+        return [row["slug"] for row in db.execute("SELECT lower(slug) AS slug FROM favorites "
+                                                  "UNION SELECT lower(slug) FROM runs ORDER BY 1")]
 
 
-def add_run(uid, data):
+def insert_run(db, uid, data):
     sources = data.get("sources", [])
     if not isinstance(sources, list) or not all(isinstance(source, dict) for source in sources):
         raise ValueError("分析来源格式无效。")
@@ -317,25 +392,72 @@ def add_run(uid, data):
            "modelId":_string(data.get("modelId"), 128), "modelName":_string(data.get("modelName"), 80),
            "modelCode":_string(data.get("modelCode"), 256), "version":_string(data.get("version", ""), 256, False),
            "at":_timestamp(), "body":_string(data.get("body"), 1000000), "sources":sources}
-    with _transaction(write=True) as db:
-        db.execute("""INSERT INTO runs(id,uid,slug,modelId,modelName,modelCode,version,at,body,sources)
-                      VALUES (:id,:uid,:slug,:modelId,:modelName,:modelCode,:version,:at,:body,:sources)""",
-                   {**run, "uid":uid, "sources":json.dumps(sources, ensure_ascii=False)})
+    db.execute("""INSERT INTO runs(id,uid,slug,modelId,modelName,modelCode,version,at,body,sources)
+                  VALUES (?,?,?,?,?,?,?,?,?,?)""",
+               (run["id"], uid, run["slug"], run["modelId"], run["modelName"], run["modelCode"],
+                run["version"], run["at"], run["body"], json.dumps(sources, ensure_ascii=False)))
     return run
 
 
+def add_run(uid, data):
+    with transaction(write=True) as db:
+        return insert_run(db, uid, data)
+
+
+def _decode_run(row):
+    if row is None:
+        return None
+    record = dict(row)
+    record["sources"] = json.loads(record["sources"])
+    return record
+
+
+def run(uid, run_id):
+    with transaction() as db:
+        return _decode_run(db.execute(f"SELECT {_RUN_FIELDS},body,sources FROM runs WHERE uid=? AND id=?",
+                                      (uid, run_id)).fetchone())
+
+
+def latest_run(uid, slug):
+    with transaction() as db:
+        order = "seq" if db.mysql else "rowid"
+        column = "slug" if db.mysql else "slug COLLATE NOCASE"
+        row = db.execute(f"SELECT {_RUN_FIELDS},body,sources FROM runs WHERE uid=? AND {column}=? "
+                         f"ORDER BY {order} DESC LIMIT 1", (uid, _slug(slug))).fetchone()
+        return _decode_run(row)
+
+
+def history(uid, page=1, size=20, slug=None):
+    if type(page) is not int or not 1 <= page <= 2**31-1 or type(size) is not int or not 1 <= size <= 100:
+        raise ValueError("页码应为正整数，每页最多 100 条。")
+    with transaction() as db:
+        order = "seq" if db.mysql else "rowid"
+        condition = "uid=?"
+        params = (uid,)
+        if slug is not None:
+            condition += " AND slug=?" if db.mysql else " AND slug COLLATE NOCASE=?"
+            params += (_slug(slug),)
+        total = db.execute(f"SELECT COUNT(*) AS n FROM runs WHERE {condition}", params).fetchone()["n"]
+        rows = db.execute(f"SELECT {_RUN_FIELDS} FROM runs WHERE {condition} ORDER BY {order} DESC LIMIT ? OFFSET ?",
+                          (*params, size, (page-1)*size))
+        return {"items":[dict(row) for row in rows], "total":total}
+
+
 def state(uid):
-    with _transaction() as db:
+    with transaction() as db:
         row = db.execute("SELECT id,name,email,openid IS NOT NULL AS wechat,default_model FROM users WHERE id=?",
                          (uid,)).fetchone()
         if not row:
             raise ValueError("账号不存在。")
         user = {"id":row["id"], "name":row["name"], "email":row["email"] or "", "wechat":bool(row["wechat"])}
-        models = [dict(r) for r in db.execute(f"SELECT {_MODEL_FIELDS} FROM models WHERE uid=? ORDER BY rowid", (uid,))]
-        favorites = [dict(r) for r in db.execute("SELECT slug,version,at FROM favorites WHERE uid=? ORDER BY rowid DESC",
-                                                  (uid,))]
-        runs = [dict(r) for r in db.execute("""SELECT id,slug,modelId,modelName,modelCode,version,at,body,sources
-                                               FROM runs WHERE uid=? ORDER BY rowid DESC""", (uid,))]
-        for run in runs:
-            run["sources"] = json.loads(run["sources"])
-        return {"user":user, "favorites":favorites, "models":models, "runs":runs, "defaultId":row["default_model"]}
+        order = "seq" if db.mysql else "rowid"
+        models = [dict(r) for r in db.execute(f"SELECT {_MODEL_FIELDS} FROM models WHERE uid=? ORDER BY {order}", (uid,))]
+        favorites = [dict(r) for r in db.execute("SELECT slug,version,at FROM favorites WHERE uid=? ORDER BY at DESC,slug",
+                                                 (uid,))]
+        group = "slug" if db.mysql else "slug COLLATE NOCASE"
+        runs = [dict(r) for r in db.execute(f"""SELECT {_RUN_FIELDS} FROM runs
+                    WHERE uid=? AND {order} IN (SELECT MAX({order}) FROM runs WHERE uid=? GROUP BY {group})
+                    ORDER BY {order} DESC LIMIT ?""", (uid, uid, STATE_RUN_LIMIT))]
+        count = db.execute("SELECT COUNT(*) AS n FROM runs WHERE uid=?", (uid,)).fetchone()["n"]
+        return {"user":user, "favorites":favorites, "models":models, "runs":runs,
+                "runCount":count, "defaultId":row["default_model"]}

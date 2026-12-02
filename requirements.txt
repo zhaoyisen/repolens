@@ -1,2 +1,5 @@
 cryptography==50.0.2
 requests==2.34.2
+PyMySQL[rsa]==1.2.4
+redis==7.4.1
+gunicorn==26.2.0
