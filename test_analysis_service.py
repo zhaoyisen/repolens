@@ -1,6 +1,7 @@
 """Service contract tests. External HTTP is replaced with recorded-shaped responses."""
 import json
 import os
+import socket
 import unittest
 from test_environment import LocalTestCase
 from unittest.mock import patch
@@ -90,6 +91,52 @@ class AnalysisTests(LocalTestCase):
         with patch("analysis_service.requests.request", self.handle):
             info = svc.repo_info("acme/atlas")
         self.assertEqual((SHA, "Python", 12), (info["version"], info["language"], info["stars"]))
+
+    def test_github_transport_error_identifies_host_and_reason_without_credentials(self):
+        for exc, hint in [
+            (requests.ConnectTimeout("secret"), "连接超时"),
+            (requests.ReadTimeout("secret"), "读取超时"),
+            (requests.ConnectionError(socket.gaierror("secret")), "DNS"),
+            (requests.exceptions.ProxyError("secret"), "代理"),
+            (requests.exceptions.SSLError("secret"), "TLS"),
+            (requests.ConnectionError("secret"), "连接失败"),
+        ]:
+            with self.subTest(reason=hint), patch("analysis_service.requests.request", side_effect=exc):
+                with self.assertRaises(svc.AnalysisError) as caught:
+                    svc.repo_info("acme/atlas")
+                self.assertIn("api.github.com", str(caught.exception))
+                self.assertIn(hint, str(caught.exception))
+                self.assertNotIn("secret", str(caught.exception))
+
+    def test_visibility_uses_anonymous_api_when_website_connection_fails(self):
+        with patch.dict(os.environ, REPOLENS_GITHUB_TOKEN="test-secret"), patch("shared_cache.client"), patch(
+                "shared_cache.check_public"), patch("shared_cache.throttle") as throttle, patch(
+                "analysis_service.requests.request", side_effect=[requests.ConnectTimeout(),
+                Response({"private": False, "full_name": "Acme/Atlas", "visibility": "public"})]) as http:
+            svc._verify_public_access("acme/atlas")
+        self.assertEqual([call.args for call in http.call_args_list], [
+            ("HEAD", "https://github.com/acme/atlas"), ("GET", "https://api.github.com/repos/acme/atlas")])
+        for call in http.call_args_list:
+            self.assertNotIn("Authorization", call.kwargs["headers"])
+            self.assertFalse(call.kwargs["allow_redirects"])
+        throttle.assert_not_called()
+
+    def test_visibility_rejects_unconfirmed_fallback_and_does_not_retry_website_denial(self):
+        for answers in [
+            [Response("gone", 404)], [Response("forbidden", 403)], [Response("moved", 301)],
+            [requests.ConnectTimeout(), Response({"private": True, "full_name": "acme/atlas"})],
+            [requests.ConnectTimeout(), Response({"private": False, "full_name": "other/repo"})],
+            [requests.ConnectTimeout(), Response({"private": False, "full_name": "acme/atlas", "visibility": "internal"})],
+            [requests.ConnectTimeout(), Response("invalid JSON")],
+            [requests.ConnectTimeout(), Response("limited", 429)], [requests.ConnectTimeout(), requests.ReadTimeout()],
+        ]:
+            with self.subTest(answers=answers), patch.dict(os.environ, REPOLENS_GITHUB_TOKEN="test-secret"), patch(
+                    "shared_cache.client"), patch("shared_cache.check_public"), patch("shared_cache.hide"), patch(
+                    "shared_cache.throttle") as throttle, patch("analysis_service.requests.request", side_effect=answers) as http:
+                with self.assertRaises(svc.AnalysisError):
+                    svc._verify_public_access("acme/atlas")
+                self.assertEqual(len(answers), http.call_count)
+                throttle.assert_not_called()
 
     def test_provider_protocols_authenticate_and_reject_unsafe_endpoints(self):
         cases = [
@@ -195,6 +242,26 @@ class AnalysisTests(LocalTestCase):
         with patch("analysis_service.requests.request", clipped):
             with self.assertRaises(svc.AnalysisError):
                 svc.generate("acme/atlas", self.model)
+
+    def test_deepseek_distinguishes_empty_truncated_and_incompatible_responses(self):
+        model = dict(self.model, provider="DeepSeek", endpoint="https://api.deepseek.com", model="deepseek-flash")
+        reasoning = {"content": "", "reasoning_content": "test-only-private-reasoning"}
+        cases = [
+            ({"choices": [{"finish_reason": "length", "message": reasoning}]}, "length"),
+            ({"choices": [{"finish_reason": "content_filter"}]}, "content_filter"),
+            ({"choices": [{"finish_reason": "stop", "message": reasoning}]}, "推理内容"),
+            ({"choices": [{"finish_reason": "stop", "message": {"content": " "}}]}, "正文为空"),
+            ({"choices": [{"message": {"content": {"text": "test-only-private-body"}}}]}, "正文格式"),
+            ({"output": []}, "choices[0].message"),
+            ({"error": {"message": "test-only-private-error"}}, "含 error"),
+        ]
+        for payload, hint in cases:
+            with self.subTest(hint=hint), patch("analysis_service.requests.request", return_value=Response(payload)) as http:
+                with self.assertRaises(svc.AnalysisError) as caught:
+                    svc._model_text(model, "system", "prompt")
+                self.assertIn(hint, str(caught.exception))
+                self.assertNotIn("test-only", str(caught.exception))
+                http.assert_called_once()
 
     def test_readme_relative_platform_guides_are_read_at_same_commit(self):
         self.documents["README.md"] += "\n" + "A" * 12000 + "\n[Codex](./docs/codex.md#install)"

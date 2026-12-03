@@ -12,9 +12,11 @@ import sqlite3
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
+import requests
 import database
+import github_transport
 import shared_cache
 
 TRENDING = "https://github.com/trending?since=weekly"
@@ -93,6 +95,37 @@ def init(directory):
             db.execute("UPDATE revisions SET first_seen=checked")
 
 
+def _read_with_proxy(req, options):
+    """Use Requests' TLS-capable CONNECT transport for a configured GitHub proxy."""
+    url = req.full_url
+    origin = urlsplit(url).netloc
+    headers = dict(req.header_items())
+    try:
+        for _ in range(10):
+            with requests.get(url, headers=headers, timeout=9, stream=True, allow_redirects=False,
+                              auth=lambda request: request, **options) as response:
+                if response.is_redirect:
+                    target = urljoin(url, response.headers["Location"])
+                    dest = urlsplit(target)
+                    if dest.scheme == "https" and dest.netloc == origin:
+                        # Match urllib's unredirected Authorization header for renamed repos.
+                        headers = dict(req.headers)
+                        url = target
+                        continue
+                if not 200 <= response.status_code < 300:
+                    raise HTTPError(url, response.status_code, "GitHub HTTP error", response.headers, None)
+                data = bytearray()
+                for chunk in response.iter_content(32_768):
+                    data.extend(chunk)
+                    if len(data) > 3_000_000:
+                        break
+                return data
+        raise ValueError("Too many GitHub redirects")
+    except requests.RequestException:
+        # refresh() logs exceptions. Keep proxy credentials and upstream messages out of logs.
+        raise OSError("GitHub proxy connection failed") from None
+
+
 def _read(url):
     if url.startswith(API + "/") and shared_cache.cooldown():
         raise ValueError("GitHub rate limit cooldown")
@@ -102,9 +135,14 @@ def _read(url):
     if token and url.startswith(API + "/"):
         req.add_unredirected_header("Authorization", "Bearer " + token)
     try:
-        with urlopen(req, timeout=9) as response:
-            raw = response.read(3_000_001)
+        options = github_transport.proxy_options(url)
+        if options:
+            raw = _read_with_proxy(req, options)
+        else:
+            with urlopen(req, timeout=9) as response:
+                raw = response.read(3_000_001)
     except HTTPError as error:
+        error.close()
         if url.startswith(API + "/"):
             shared_cache.throttle(error.code, error.headers or {})
         raise

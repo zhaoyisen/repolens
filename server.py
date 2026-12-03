@@ -19,6 +19,7 @@ import analysis_service
 import ranks
 import jobs
 import database
+from local_config import load_local_env
 
 ROOT = Path(__file__).resolve().parent
 STATIC = {'index.html','app.js','personal.js','project.js','activity.js','base.css','tokens.css','style.css','assets/mark.svg'}
@@ -237,9 +238,10 @@ def create_server(host,port,directory,scheduler=True):
 
 
 if __name__=='__main__':
+    load_local_env()
     parser=argparse.ArgumentParser()
-    parser.add_argument('--host',default='127.0.0.1')
-    parser.add_argument('--port',type=int,default=18765)
+    parser.add_argument('--host',default=os.getenv('REPOLENS_HOST','127.0.0.1'))
+    parser.add_argument('--port',type=int,default=os.getenv('REPOLENS_PORT','18765'))
     parser.add_argument('--data',type=Path,default=Path(os.getenv('REPOLENS_DATA',str(Path.home()/'.repolens'))))
     args=parser.parse_args()
     create_server(args.host,args.port,args.data).serve_forever()

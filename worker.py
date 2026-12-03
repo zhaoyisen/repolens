@@ -14,6 +14,7 @@ import accounts
 import analysis_service
 import jobs
 import ranks
+from local_config import load_local_env
 
 
 log = logging.getLogger("repolens.worker")
@@ -86,6 +87,7 @@ def _loop(stop, beat):
 
 
 def main():
+    load_local_env()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path(os.getenv("REPOLENS_DATA", str(Path.home() / ".repolens"))))
     parser.add_argument("--once", action="store_true", help="Claim and process up to one job")

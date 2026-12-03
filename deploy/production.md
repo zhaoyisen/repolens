@@ -5,17 +5,17 @@
 使用带 Compose v2 的 Linux 主机、可通过内网连接的 MySQL 8 和 Redis 7。生产 Compose 定义 web、worker 和 scheduler，默认仅在主机 127.0.0.1:18765 发布 HTTP。域名与 TLS 证书由现有反向代理管理。
 
 1. 在 MySQL 创建专用空库 `repolens`（字符集 utf8mb4，InnoDB）。限制账号来源为应用网络。迁移账号需在该库建表、建索引和写入；日常服务使用仅可在此库读取和修改数据的账号。部署主机和库如果分开，使用可信内网连接。
-2. 在项目目录执行下面的命令。编辑 .env，填入容器可达的数据库和 Redis 地址、域名、GitHub Token 和加密密钥。容器中的 localhost 只指容器自身，示例中的 host.docker.internal 指 Docker 主机；已有服务须允许来自应用网络的连接。Redis 使用专用凭据。请按 URL 编码连接密码中的特殊字符。
-3. 单独生成生产 Fernet 密钥并保存到受控密钥存储，与备份配套管理。可用下面的 Python 命令将密钥追加到受保护的空配置模板（先删除模板中的空键行）。该值需要在三个进程间保持一致，镜像升级时沿用。
+2. 在项目目录编辑 `.env`。模板默认供本机 SQLite 使用。生产部署须取消 `REPOLENS_PUBLIC_ORIGIN`、`REPOLENS_MYSQL_URL` 和 `REPOLENS_REDIS_URL` 的注释，填写实际 HTTPS 站点地址和容器可达的服务地址。示例中的 `host.docker.internal` 指 Docker 主机。限制数据库及 Redis 的连接来源，为 Redis 使用专用凭据，并按 URL 编码密码中的保留字符。反向代理覆盖 `X-Real-IP` 后启用 `REPOLENS_TRUST_PROXY=1`。按需填写 GitHub Token。
+3. 首次部署时生成生产 Fernet 密钥并保存到受控密钥存储，与备份配套管理。下面的命令会把密钥追加到新配置中。三个进程共用该密钥，升级或恢复已有站点时沿用原值。
 4. 先运行版本化迁移，再启动服务。首发空库，用户自行注册。榜单首次采集后可见，有可核实的基线后才显示七天净增数。
 
 ```sh
 umask 077
-cp .env.example .env
+[ -f .env ] || cp .env.example .env
 docker compose build
-sed -i '/^REPOLENS_FERNET_KEY=$/d' .env
-docker run --rm --entrypoint python repolens:local -c "from cryptography.fernet import Fernet; print('REPOLENS_FERNET_KEY='+Fernet.generate_key().decode())" >> .env
-# 编辑 .env，设置连接信息和 REPOLENS_PUBLIC_ORIGIN
+# 仅用于首次部署，新模板的密钥行以 # 开头
+grep -q '^REPOLENS_FERNET_KEY=' .env || docker run --rm --entrypoint python repolens:local -c "from cryptography.fernet import Fernet; print('REPOLENS_FERNET_KEY='+Fernet.generate_key().decode())" >> .env
+# 编辑 .env，按上文启用并填写生产参数
 # 迁移配置复制自运行配置，仅将数据库连接替换为本库 DDL 账号
 REPOLENS_ENV_FILE=/secure/repolens-migrate.env docker compose run --rm web python -m database migrate
 # .env 使用运行账号
@@ -24,6 +24,86 @@ docker compose ps
 ```
 
 迁移工具校验已应用脚本的校验和。对现有版本新增顺序编号的脚本。数据库错误会使启动失败。在同一库运行多份 worker 时，全站和每人并发上限须使用相同配置。
+
+## GitHub 出口故障排查
+
+当公开项目页和分析任务同时提示“无法连接 GitHub”时，先在部署主机的 Compose 项目目录执行下面的只读探测。如果部署时指定了 Compose 文件、项目名或环境文件，沿用同一组参数和 `REPOLENS_ENV_FILE`。这段命令在容器内匿名访问 `backnotprop/plannotator`，每个容器有 40 秒总时限，只显示路由类型、目标主机、HTTP 状态或异常类型。旧镜像可用它验证容器现有的 `HTTPS_PROXY`、`NO_PROXY` 和证书配置。配置专用代理后，探测将改用该代理；应用本身需升级后才识别专用变量。
+
+```sh
+probe_github() {
+  docker compose exec -T "$1" python -u - <<'PY'
+import os, signal
+from urllib.parse import urlsplit
+import requests
+
+signal.alarm(40)
+with requests.Session() as client:
+    client.auth = lambda req: req  # Keep every request anonymous even if .netrc exists.
+    proxy = os.getenv("REPOLENS_GITHUB_PROXY")
+    if proxy:
+        client.trust_env = False
+        client.proxies["https"] = proxy
+    client.verify = os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("CURL_CA_BUNDLE") or True
+    print("route =", "REPOLENS_GITHUB_PROXY" if proxy else "environment (proxy or direct)")
+    for method, url in (
+        ("GET", "https://api.github.com/repos/backnotprop/plannotator"),
+        ("HEAD", "https://github.com/backnotprop/plannotator"),
+        ("GET", "https://raw.githubusercontent.com/backnotprop/plannotator/main/README.md"),
+    ):
+        print(urlsplit(url).hostname, end=" ", flush=True)
+        try:
+            with client.request(method, url, stream=True, timeout=(4, 6), allow_redirects=False) as response:
+                print("HTTP", response.status_code)
+        except Exception as exc:
+            print(type(exc).__name__)
+PY
+}
+probe_github web
+probe_github worker
+probe_github scheduler
+```
+
+对这些已知公开地址，HTTP 200 表示该路径可达。403 或 429 表示已收到 HTTP 响应，需核对 GitHub 配额或出口访问策略。超时或 ConnectionError 时检查对应容器的 DNS 和网络出口，ProxyError 时检查容器到代理的连接及代理鉴权，SSLError 时检查证书信任。GitHub Token 用于 API 鉴权，增加配额需要先能连通 API。如果仅仓库网页连接失败，升级后应用会在检查仓库可见性时通过匿名 API 核实仓库公开状态。原始文件的可达性仍要单独检查。
+
+如果现有出口不通且已有容器可达的可信正向代理，在生产 `.env` 中填写 `REPOLENS_GITHUB_PROXY=http://proxy.internal:3128`，将示例地址换成实际地址。使用自定义 `REPOLENS_ENV_FILE` 时编辑其指向的运行配置。支持 HTTP 或 HTTPS 代理，代理需允许 CONNECT 到 GitHub 的 443 端口。需要鉴权时，在受限权限的配置文件中填写代理 URL，用户名和密码中的保留字符要按 URL 编码。宿主机提供代理时可使用 Compose 已配置的 `host.docker.internal`，代理要监听 Docker 网桥可达的地址。留空沿用原有网络配置。
+
+这个变量只用于服务端读取 `api.github.com`、`github.com`、`raw.githubusercontent.com` 和 `docs.github.com`。模型服务保留自己的网络配置。将含此功能的源码放到部署目录，等正在生成的任务结束后，重建镜像并重建三个应用容器，使新代码和配置生效。
+
+```sh
+docker compose build web
+docker compose up -d --no-deps --force-recreate web worker scheduler
+docker compose ps
+```
+
+重跑上面的容器探测。然后在 web 容器内请求项目接口，使用 `REPOLENS_PUBLIC_ORIGIN` 中的主机名和端口通过应用的 Host 校验。成功时核对 `slug` 和提交 SHA `version`。接口可能命中缓存，前面的容器探测可单独验证实时出口。
+
+```sh
+docker compose exec -T web python - <<'PY'
+import json
+import os
+from http.client import HTTPConnection, HTTPException
+from urllib.parse import urlsplit
+
+host = urlsplit(os.environ["REPOLENS_PUBLIC_ORIGIN"]).netloc
+conn = HTTPConnection("127.0.0.1", 8000, timeout=60)
+try:
+    conn.request("GET", "/api/repo?slug=backnotprop/plannotator", headers={"Host": host})
+    response = conn.getresponse()
+    print("HTTP", response.status, flush=True)
+    data = json.load(response)
+    if response.status == 200:
+        print("slug =", data["slug"], "version =", data["version"])
+    else:
+        print("error =", data.get("error", response.reason))
+        raise SystemExit(1)
+except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
+    raise SystemExit("error = " + type(exc).__name__)
+finally:
+    conn.close()
+PY
+```
+
+再通过站点打开实际出错的项目，用测试账号对该项目提交一次分析并检查任务结果及报告 SHA。此步骤会调用账号配置的模型。榜单采集在下一轮核对 `captured`、`status` 和 `measuredCount`。回退专用代理配置时，将变量清空，重新执行上面的容器重建命令。
 
 ## 反向代理
 

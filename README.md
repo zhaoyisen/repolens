@@ -8,22 +8,37 @@
 
 ## Windows 启动
 
+首次使用时，在 PowerShell 安装依赖并从模板创建配置文件。
+
 ```powershell
 cd D:\devlop\github-tool
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+if (!(Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
+```
+
+在项目根目录编辑 `.env`，然后在两个 PowerShell 窗口分别运行以下命令。两个进程启动时自动读取同一份配置，修改后重启两个进程即可生效。
+
+```powershell
+cd D:\devlop\github-tool
 .\.venv\Scripts\python.exe server.py
 ```
 
-另开一个终端，在同一项目目录运行 `.\.venv\Scripts\python.exe worker.py`，由它处理提交的分析。
+```powershell
+cd D:\devlop\github-tool
+.\.venv\Scripts\python.exe worker.py
+```
 
 打开 [RepoLens 本地站点](http://127.0.0.1:18765/)。注册账号后在「模型设置」添加服务商、模型标识和 API Key。测试连接会向选定模型发起一次真实请求。首次总结预选默认配置，同一项目下次分析预选上次成功使用的配置。生成或取证失败时保留原有历史。
 
 ## 运行配置
 
+本地服务参数统一在项目根目录的 `.env` 修改，可选项见 [.env.example](.env.example)。对支持命令行参数的设置，优先级依次为命令行参数、进程已有的环境变量、`.env`、程序默认值。例如 `python server.py --port 8080` 可临时覆盖 `.env` 中的端口。
+
 | 环境变量 | 用途 |
 |---|---|
-| REPOLENS_DATA | 本机 SQLite 开发数据目录，默认是当前用户目录下的 `.repolens`。生产 MySQL 和 Fernet 的备份、恢复见部署手册。 |
+| REPOLENS_HOST / REPOLENS_PORT | 本地网站监听地址和端口，默认 `127.0.0.1` 和 `18765`。 |
+| REPOLENS_DATA | 本机 SQLite 数据目录，默认是当前用户目录下的 `.repolens`。在 `.env` 里可填 `D:/repolens-data` 或相对于项目根目录的路径。 |
 | REPOLENS_GITHUB_TOKEN | 可选，用于提高 GitHub API 配额。只需公开仓库读取权限。 |
 | REPOLENS_MODEL_ENDPOINTS | 管理员允许站点用户访问的额外模型服务基地址，如内网 LiteLLM 网关。多个用英文逗号分隔。个人也可直接填写服务器可直连的公网 HTTPS 模型地址。 |
 | REPOLENS_DOC_HOSTS | 允许读取的额外官方文档域名，按完整域名匹配，多个用英文逗号分隔。 |

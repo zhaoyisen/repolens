@@ -158,7 +158,7 @@
     const active=Object.hasOwn(titles,view)?view:'ranking';
     if(active==='project')loadRepo(params.repo || params.slug);
     const user=Personal.currentUser();
-    document.title=titles[active]+' | RepoLens';
+    document.title=titles[active]+' | 开源透镜 · RepoLens';
     account.innerHTML=(user?icon('user',15):'')+esc(user?.name||'登录 / 注册');
     account.setAttribute('aria-label',user?'管理我的账号':'登录或注册');
     nav.querySelectorAll('.nav-link').forEach(a=> {

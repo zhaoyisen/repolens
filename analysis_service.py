@@ -13,6 +13,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import requests
 import urllib3
+import github_transport
 import shared_cache
 
 
@@ -22,6 +23,30 @@ class AnalysisError(ValueError):
 
 class _SizeLimit(AnalysisError):
     pass
+
+
+class _GitHubConnectionError(AnalysisError):
+    pass
+
+
+def _github_connection_reason(exc):
+    # Requests wraps socket and streaming errors in urllib3 exceptions.
+    for _ in range(8):
+        if not isinstance(exc, BaseException):
+            break
+        if isinstance(exc, requests.exceptions.ProxyError):
+            return "代理连接失败"
+        if isinstance(exc, requests.exceptions.SSLError):
+            return "TLS 握手或证书校验失败"
+        if isinstance(exc, requests.exceptions.ConnectTimeout):
+            return "连接超时"
+        if isinstance(exc, (requests.exceptions.ReadTimeout, urllib3.exceptions.ReadTimeoutError)):
+            return "读取超时"
+        if isinstance(exc, socket.gaierror):
+            return "DNS 解析失败"
+        nested = exc.args[0] if exc.args and isinstance(exc.args[0], BaseException) else None
+        exc = exc.__cause__ or getattr(exc, "reason", None) or nested or exc.__context__
+    return "连接失败"
 
 
 BASES = {
@@ -55,16 +80,18 @@ def _status(label, status):
     raise AnalysisError(f"{label}返回 HTTP {status}{hint}。")
 
 
-def _request(method, url, label, limit, **kwargs):
+def _request(method, url, label, limit, *, share_quota=True, **kwargs):
     """Hard cap decoded response bytes; never forward credentials on redirects."""
     github = url.startswith("https://api.github.com/")
-    if github and shared_cache.cooldown():
+    if github and share_quota and shared_cache.cooldown():
         raise AnalysisError("GitHub 已限流，请在配额恢复后重试。")
     try:
+        if method in ("GET", "HEAD"):
+            kwargs.update(github_transport.proxy_options(url))
         with requests.request(method, url, allow_redirects=False, stream=True,
                               timeout=(5, 120 if method == "POST" else 15),
                               auth=lambda request: request, **kwargs) as response:
-            if github:
+            if github and share_quota:
                 shared_cache.throttle(response.status_code, response.headers)
             if response.status_code in (404, 410):
                 path = urlsplit(url).path
@@ -80,7 +107,11 @@ def _request(method, url, label, limit, **kwargs):
                 if len(data) > limit:
                     raise _SizeLimit(f"{label}返回的资料超出读取上限。")
             return bytes(data)
-    except requests.RequestException:
+    except requests.RequestException as exc:
+        if method in ("GET", "HEAD") and github_transport.is_github_url(url):
+            if isinstance(exc, requests.exceptions.InvalidProxyURL):
+                raise AnalysisError("GitHub 代理地址无效，请检查服务端代理配置。") from None
+            raise _GitHubConnectionError(f"{label}请求 {urlsplit(url).hostname} 时{_github_connection_reason(exc)}。") from None
         raise AnalysisError(f"无法连接{label}或请求超时，请核对网络与服务地址。") from None
 
 
@@ -123,7 +154,23 @@ def _verify_public_access(slug):
     except shared_cache.HiddenRepository as exc:
         raise AnalysisError(str(exc)) from None
     if os.getenv("REPOLENS_GITHUB_TOKEN") and shared_cache.client() is not None:
-        _request("HEAD", "https://github.com/" + slug, "GitHub", 0, headers={"User-Agent": "RepoLens"})
+        headers = {"User-Agent": "RepoLens"}
+        try:
+            _request("HEAD", "https://github.com/" + slug, "GitHub", 0, headers=headers)
+        except _GitHubConnectionError as website_error:
+            # Both visibility checks must be anonymous, even when a privileged token is configured.
+            try:
+                raw = _request("GET", "https://api.github.com/repos/" + slug, "GitHub 匿名公开性校验",
+                               512_000, share_quota=False, headers=headers)
+                repo = _object(raw, "GitHub 匿名公开性校验")
+            except AnalysisError as api_error:
+                raise AnalysisError(f"{website_error}备用校验失败。{api_error}") from None
+            if repo.get("private") is True or repo.get("visibility") in ("private", "internal"):
+                shared_cache.hide(slug)
+            name = repo.get("full_name")
+            if (repo.get("private") is not False or repo.get("visibility", "public") != "public" or
+                    not isinstance(name, str) or name.lower() != slug.lower()):
+                raise AnalysisError("GitHub 匿名 API 未确认该仓库公开。")
 
 
 def _cached(slug, kind, identity, load):
@@ -176,6 +223,13 @@ def skill_catalog_at(info):
                "url": blob + quote(p, safe="/")} for p in paths[:500]]
     return {"version": info["version"], "truncated": bool(tree.get("truncated") or len(paths) > len(skills)),
             "skills": skills}
+
+
+def _check_model_stop(reason):
+    if reason in ("length", "max_tokens", "MAX_TOKENS"):
+        raise AnalysisError(f"模型在生成完整正文前达到输出上限（{reason}）。")
+    if reason in ("content_filter", "SAFETY"):
+        raise AnalysisError(f"模型服务因内容过滤停止生成（{reason}）。")
 
 
 def _model_text(model, system, prompt, probe=False):
@@ -232,23 +286,35 @@ def _model_text(model, system, prompt, probe=False):
     else:
         raw = _public_https("POST", url, "模型服务", 1_500_000, headers, body)
     result = _object(raw, "模型服务")
+    if result.get("error"):
+        raise AnalysisError("模型服务返回了含 error 的响应，请在服务商请求记录中核对错误。")
+    reasoning = None
     try:
         if provider == "claude":
-            finish = result.get("stop_reason")
+            expected = "content"
+            _check_model_stop(result.get("stop_reason"))
             answer = "\n".join(p["text"] for p in result["content"] if p.get("type") == "text")
         elif provider == "gemini":
-            finish = result["candidates"][0].get("finishReason")
-            parts = result["candidates"][0]["content"]["parts"]
+            expected = "candidates[0].content.parts"
+            candidate = result["candidates"][0]
+            _check_model_stop(candidate.get("finishReason"))
+            parts = candidate["content"]["parts"]
             answer = "\n".join(p["text"] for p in parts if "text" in p and not p.get("thought"))
         else:
-            finish = result["choices"][0].get("finish_reason")
-            answer = result["choices"][0]["message"]["content"]
-        if not isinstance(answer, str) or not answer.strip():
-            raise ValueError
-    except (IndexError, KeyError, AttributeError, TypeError, ValueError):
-        raise AnalysisError("模型没有返回可用的正文，请检查模型标识、权限与接口协议。") from None
-    if finish in ("length", "max_tokens", "MAX_TOKENS", "content_filter", "SAFETY"):
-        raise AnalysisError("模型提前中止了正文，请检查模型限制或更换模型后重试。")
+            expected = "choices[0].message"
+            choice = result["choices"][0]
+            _check_model_stop(choice.get("finish_reason"))
+            message = choice["message"]
+            answer = message.get("content")
+            reasoning = message.get("reasoning_content")
+    except (IndexError, KeyError, AttributeError, TypeError):
+        raise AnalysisError(f"模型响应结构与所选接口协议不匹配，请核对响应中的 {expected}。") from None
+    if answer is not None and not isinstance(answer, str):
+        raise AnalysisError("模型返回的正文格式与接口协议不符，预期为文本。")
+    if not answer or not answer.strip():
+        if isinstance(reasoning, str) and reasoning.strip():
+            raise AnalysisError("模型返回了推理内容，最终正文为空。")
+        raise AnalysisError("模型响应的最终正文为空。")
     return answer.strip()
 
 
